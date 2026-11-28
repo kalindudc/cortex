@@ -6,7 +6,7 @@ import {
   RECALL_CUE,
   type RequestStart,
   readRequest,
-  readStart,
+  readStart as readRecordedStart,
   STEER_PROVIDERS,
   shouldCheckpoint,
   startedBy,
@@ -40,6 +40,8 @@ function start(over: Partial<RequestStart> = {}): RequestStart {
   return { seq: 1, createdAt: 1, text: "fix the parser bug", initiator: "user", first: false, ...over };
 }
 
+const readStart = (row: EventRow) => readRecordedStart(row, "cortex");
+
 describe("readStart", () => {
   test("the text leaves out agent-only parts and leading dashes, is cut to 1000, and first follows the target", () => {
     const row = requestRow([text("-- fix the parser"), { type: "image", url: "x" }, text("HIDDEN", "agent-only")], {
@@ -52,6 +54,15 @@ describe("readStart", () => {
     expect(long?.first).toBe(false);
     expect(readStart(requestRow([text("only for the agent", "agent-only")]))?.text).toBe("");
     expect(readStart(requestRow([text("a minion report")], { initiator: "agent" }))?.initiator).toBe("agent");
+  });
+
+  test("keeps legacy text without a mentions field and still excludes agent-only text", () => {
+    const row = requestRow([
+      { type: "text", text: "fix the parser" },
+      { type: "text", text: "hidden note", visibility: "agent-only" },
+    ]);
+    expect(readStart(row)?.text).toBe("fix the parser");
+    expect(readStart(row)?.lookupText).toBeUndefined();
   });
 
   test("null on another row type or a malformed row", () => {

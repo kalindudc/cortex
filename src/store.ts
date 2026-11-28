@@ -1,10 +1,18 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import type { ResourceScope, TaskState, Versions, WriteGuard } from "./contracts.ts";
+import type { MemorySearchResult, ResourceScope, TaskState, Versions, WriteGuard } from "./contracts.ts";
 import { canonicalDatabasePath, type OwnerLease, OwnershipError, tryAcquireOwnership } from "./ownership.ts";
 import { dbPath, ensureConfigDir } from "./paths.ts";
-import { MEMORY_LIMITS, memorySections } from "./memory.ts";
+import {
+  MEMORY_LIMITS,
+  memoryKeys,
+  memoryPhrases,
+  memoryRefs,
+  memorySections,
+  memoryTerms,
+  recencyIntent,
+} from "./memory.ts";
 
 export type TaskStatus = "draft" | "open" | "review" | "blocked" | "done";
 export type Severity = "progress" | "review" | "blocked";
@@ -144,6 +152,23 @@ export type LinkedStream = { id: number; status: TaskStatus; activity: number };
  * pull request (`pr`, key = `<repo path>#<number>`).
  */
 export type MemoryLink = { kind: "named" | "parent" | "thread" | "ticket" | "pr"; key: string };
+
+type MemoryRankingOptions = {
+  lane?: string;
+  boost?: string;
+  recent?: boolean;
+  phrases?: readonly (readonly string[])[];
+  limit?: number;
+  exclude?: readonly number[];
+};
+type LinkedMemoryRefs = {
+  ids?: readonly number[];
+  parent?: string;
+  threads?: readonly string[];
+  tickets?: readonly string[];
+  prs?: readonly string[];
+};
+type LinkedMemoryOptions = { exclude?: readonly number[]; own?: readonly number[]; lane?: string; limit?: number };
 /**
  * One memory-search hit (GET /api/memory/search); `latest` is null when the hit is its own chain head. A linked
  * hit carries `via` (no score, matched terms or snippet) and is listed before the ranked keyword hits.
@@ -557,6 +582,8 @@ const ACTIVITY_SQL = `MAX(t.created, COALESCE(e.edited, 0), COALESCE((
  * linked), so no read can drift from the others.
  */
 const MEMORY_EXCLUDED_SQL = "EXISTS (SELECT 1 FROM memory_exclusions x WHERE x.task_id = t.id)";
+const MEMORY_UPDATE_SUMMARIES_SQL = `SELECT summary FROM updates
+  WHERE task_id = ? AND summary NOT LIKE 'status \u2192 %' AND summary <> 'created' ORDER BY id;`;
 
 /**
  * A GROUP_CONCAT'd tag list as a sorted array. Sorted here, not with GROUP_CONCAT(... ORDER BY), which needs
@@ -3176,11 +3203,7 @@ export class Store {
     const link = this.db.query<unknown, [number, number]>(
       `INSERT OR IGNORE INTO _memory_links (task_id, ref_id) VALUES (?, ?);`,
     );
-    const log = this.db.query<{ summary: string }, [number]>(
-      `SELECT summary FROM updates
-        WHERE task_id = ? AND summary NOT LIKE 'status \u2192 %' AND summary <> 'created'
-        ORDER BY id;`,
-    );
+    const log = this.db.query<{ summary: string }, [number]>(MEMORY_UPDATE_SUMMARIES_SQL);
     let next =
       (this.db.query<{ max: number | null }, []>(`SELECT MAX(rowid) AS max FROM _memory_sections;`).get()?.max ?? 0) +
       1;
@@ -3249,6 +3272,58 @@ export class Store {
     return head ? { id: head.id, status: head.status, activity: head.activity } : null;
   }
 
+  private withPreparedMemory<T>(lookup: () => T): T {
+    return this.db.transaction(() => {
+      this.ensureMemoryIndex();
+      this.reconcileMemoryIndex();
+      return lookup();
+    })();
+  }
+
+  /** Resolve linked and lexical hits from one reconciled snapshot, sharing the response budget. */
+  queryMemory(
+    q: string,
+    opts: {
+      lane?: string;
+      boost?: string;
+      limit?: number;
+      exclude?: readonly number[];
+      related?: string;
+      self?: string;
+      linkedOnly?: boolean;
+    } = {},
+  ): MemorySearchResult {
+    const { terms, recent } = recencyIntent(memoryTerms(q));
+    const refs = { ...memoryRefs(q), parent: opts.related };
+    const linked = Boolean(
+      refs.parent || refs.ids.length || refs.threads.length || refs.tickets.length || refs.prs.length,
+    );
+    const lexical = terms.length > 0 && !opts.linkedOnly;
+    if (!linked && !lexical) return { terms, recent, hits: [] };
+
+    const phrases = lexical ? memoryPhrases(q) : undefined;
+    const limit = clampInt(Math.min(opts.limit ?? MEMORY_LIMITS.hits, MEMORY_LIMITS.maxHits), 1, MEMORY_LIMITS.maxHits);
+    return this.withPreparedMemory(() => {
+      // The caller already knows its own work, but can explicitly name one of its streams.
+      const own = opts.self ? this.memoryStreams({ author: opts.self, limit: 50 }).map(row => row.id) : [];
+      const hits = linked
+        ? this.linkedMemoryFromIndex(refs, { ...opts, own, limit: Math.min(limit, MEMORY_LIMITS.linked) })
+        : [];
+      if (lexical && hits.length < limit) {
+        hits.push(
+          ...this.searchMemoryFromIndex(terms, {
+            ...opts,
+            limit: limit - hits.length,
+            exclude: [...(opts.exclude ?? []), ...own, ...hits.map(hit => hit.id)],
+            recent,
+            phrases,
+          }),
+        );
+      }
+      return { terms, recent, hits };
+    });
+  }
+
   /**
    * Ranked memory hits for already-tokenized `terms` (src/memory.ts
    * memoryTerms: the ONLY text that may reach MATCH, each term quoted).
@@ -3276,221 +3351,258 @@ export class Store {
    * stream. Ensures and reconciles the index in the same transaction, so a
    * hit always reflects the current task.
    */
-  searchMemory(
-    terms: readonly string[],
-    opts: {
-      lane?: string;
-      boost?: string;
-      recent?: boolean;
-      phrases?: readonly (readonly string[])[];
-      limit?: number;
-      exclude?: readonly number[];
-    } = {},
-  ): MemoryHit[] {
+  searchMemory(terms: readonly string[], opts: MemoryRankingOptions = {}): MemoryHit[] {
     if (terms.length === 0) return [];
+    return this.withPreparedMemory(() => this.searchMemoryFromIndex(terms, opts));
+  }
+
+  private searchMemoryFromIndex(terms: readonly string[], opts: MemoryRankingOptions): MemoryHit[] {
     const limit = clampInt(opts.limit ?? MEMORY_LIMITS.hits, 1, MEMORY_LIMITS.maxHits);
     const exclude = new Set(opts.exclude ?? []);
-    return this.db.transaction((): MemoryHit[] => {
-      this.ensureMemoryIndex();
-      this.reconcileMemoryIndex();
-      const matchOne = this.db.query<{ id: number }, [string]>(
-        `SELECT rowid AS id FROM _memory_sections WHERE _memory_sections MATCH ?;`,
-      );
-      const sets = terms.map(term => new Set(matchOne.all(quoteTerm(term)).map(row => row.id)));
-      // One group per distinct match set; a term matching nothing is its own group.
-      const groups = new Map<string, Set<number>>();
-      sets.forEach((set, i) => {
-        const key = set.size === 0 ? `none:${i}` : [...set].sort((a, b) => a - b).join(",");
-        groups.set(key, set);
-      });
-      const needed = Math.min(groups.size, MEMORY_LIMITS.minMatched);
-      const coverage = new Map<number, number>();
-      for (const set of groups.values()) for (const id of set) coverage.set(id, (coverage.get(id) ?? 0) + 1);
-      const qualifying = new Set([...coverage].filter(([, n]) => n >= needed).map(([id]) => id));
-      if (qualifying.size === 0) return [];
-      const match = terms.map(quoteTerm).join(" OR ");
-      const params: string[] = [match];
-      let laneClause = "";
-      if (opts.lane) {
-        laneClause = "AND t.lane = ?";
-        params.push(opts.lane);
-      }
-      const phrased = new Set<number>();
-      for (const parts of (opts.phrases ?? []).slice(0, MEMORY_LIMITS.phrases)) {
-        for (const row of matchOne.all(quoteTerm(parts.join(" ")))) phrased.add(row.id);
-      }
-      // Walk the ranked sections once (no IN list over thousands of rowids),
-      // keeping each task's best qualifying section: more groups, then BM25.
-      const ranked = this.db
-        .query<{ rowid: number; task_id: number; lane: string; rank: number }, string[]>(
-          `SELECT _memory_sections.rowid AS rowid, _memory_sections.task_id AS task_id, t.lane AS lane,
+    const matchOne = this.db.query<{ id: number }, [string]>(
+      `SELECT rowid AS id FROM _memory_sections WHERE _memory_sections MATCH ?;`,
+    );
+    const sets = terms.map(term => new Set(matchOne.all(quoteTerm(term)).map(row => row.id)));
+    // One group per distinct match set; a term matching nothing is its own group.
+    const groups = new Map<string, Set<number>>();
+    sets.forEach((set, i) => {
+      const key = set.size === 0 ? `none:${i}` : [...set].sort((a, b) => a - b).join(",");
+      groups.set(key, set);
+    });
+    const needed = Math.min(groups.size, MEMORY_LIMITS.minMatched);
+    const coverage = new Map<number, number>();
+    for (const set of groups.values()) for (const id of set) coverage.set(id, (coverage.get(id) ?? 0) + 1);
+    const qualifying = new Set([...coverage].filter(([, n]) => n >= needed).map(([id]) => id));
+    if (qualifying.size === 0) return [];
+    const match = terms.map(quoteTerm).join(" OR ");
+    const params: string[] = [match];
+    let laneClause = "";
+    if (opts.lane) {
+      laneClause = "AND t.lane = ?";
+      params.push(opts.lane);
+    }
+    const phrased = new Set<number>();
+    for (const parts of (opts.phrases ?? []).slice(0, MEMORY_LIMITS.phrases)) {
+      for (const row of matchOne.all(quoteTerm(parts.join(" ")))) phrased.add(row.id);
+    }
+    // Walk the ranked sections once (no IN list over thousands of rowids),
+    // keeping each task's best qualifying section: more groups, then BM25.
+    const ranked = this.db
+      .query<{ rowid: number; task_id: number; lane: string; rank: number }, string[]>(
+        `SELECT _memory_sections.rowid AS rowid, _memory_sections.task_id AS task_id, t.lane AS lane,
                   bm25(_memory_sections, 0.0, 6.0, 4.0, 1.0) AS rank
              FROM _memory_sections JOIN tasks t ON t.id = _memory_sections.task_id
             WHERE _memory_sections MATCH ? ${laneClause}
             ORDER BY rank;`,
-        )
-        .all(...params);
-      type Kept = { rowid: number; taskId: number; groups: number; score: number; activity: number; dormant: boolean };
-      const kept = new Map<number, Kept>();
-      const phraseTasks = new Set<number>();
-      for (const row of ranked) {
-        if (exclude.has(row.task_id)) continue;
-        if (phrased.has(row.rowid)) phraseTasks.add(row.task_id);
-        if (!qualifying.has(row.rowid)) continue;
-        const groups = coverage.get(row.rowid) ?? 0;
-        const current = kept.get(row.task_id);
-        if (current && current.groups >= groups) continue; // ranked order: the first of equal groups has the best BM25
-        const boost = opts.boost !== undefined && row.lane === opts.boost ? MEMORY_LIMITS.laneBoost : 1;
-        kept.set(row.task_id, {
-          rowid: row.rowid,
-          taskId: row.task_id,
-          groups,
-          score: -row.rank * boost,
-          activity: 0,
-          dormant: false,
-        });
-      }
-      // A done digest (many outgoing links, as a journal has) or a done stream whose body went unsynced past oldDays
-      // was rarely what an agent opened: it ranks after the rest, and still fills a slot when nothing else qualifies.
-      // An open umbrella stream that cites many tasks is still live work, so status gates both.
-      const dormantOf = this.db.query<{ links: number; status: string; synced: number }, [number]>(
-        `SELECT (SELECT COUNT(*) FROM _memory_links WHERE task_id = t.id) AS links, t.status,
+      )
+      .all(...params);
+    type Kept = { rowid: number; taskId: number; groups: number; score: number; activity: number; dormant: boolean };
+    const kept = new Map<number, Kept>();
+    const phraseTasks = new Set<number>();
+    for (const row of ranked) {
+      if (exclude.has(row.task_id)) continue;
+      if (phrased.has(row.rowid)) phraseTasks.add(row.task_id);
+      if (!qualifying.has(row.rowid)) continue;
+      const groups = coverage.get(row.rowid) ?? 0;
+      const current = kept.get(row.task_id);
+      if (current && current.groups >= groups) continue; // ranked order: the first of equal groups has the best BM25
+      const boost = opts.boost !== undefined && row.lane === opts.boost ? MEMORY_LIMITS.laneBoost : 1;
+      kept.set(row.task_id, {
+        rowid: row.rowid,
+        taskId: row.task_id,
+        groups,
+        score: -row.rank * boost,
+        activity: 0,
+        dormant: false,
+      });
+    }
+    // A done digest (many outgoing links, as a journal has) or a done stream whose body went unsynced past oldDays
+    // was rarely what an agent opened: it ranks after the rest, and still fills a slot when nothing else qualifies.
+    // An open umbrella stream that cites many tasks is still live work, so status gates both.
+    const dormantOf = this.db.query<{ links: number; status: string; synced: number }, [number]>(
+      `SELECT (SELECT COUNT(*) FROM _memory_links WHERE task_id = t.id) AS links, t.status,
                 COALESCE(e.edited, t.created) AS synced
            FROM tasks t LEFT JOIN _body_edits e ON e.task_id = t.id WHERE t.id = ?;`,
+    );
+    const oldBefore = Date.now() - MEMORY_LIMITS.oldDays * 86_400_000;
+    for (const hit of kept.values()) {
+      const row = dormantOf.get(hit.taskId);
+      hit.dormant =
+        row !== null && row.status === "done" && (row.links >= MEMORY_LIMITS.digestLinks || row.synced < oldBefore);
+    }
+    if (opts.recent) {
+      const activityOf = this.db.query<{ activity: number }, [number]>(
+        `SELECT ${ACTIVITY_SQL} AS activity FROM tasks t LEFT JOIN _body_edits e ON e.task_id = t.id WHERE t.id = ?;`,
       );
-      const oldBefore = Date.now() - MEMORY_LIMITS.oldDays * 86_400_000;
-      for (const hit of kept.values()) {
-        const row = dormantOf.get(hit.taskId);
-        hit.dormant =
-          row !== null && row.status === "done" && (row.links >= MEMORY_LIMITS.digestLinks || row.synced < oldBefore);
-      }
-      if (opts.recent) {
-        const activityOf = this.db.query<{ activity: number }, [number]>(
-          `SELECT ${ACTIVITY_SQL} AS activity FROM tasks t LEFT JOIN _body_edits e ON e.task_id = t.id WHERE t.id = ?;`,
-        );
-        for (const hit of kept.values()) hit.activity = activityOf.get(hit.taskId)?.activity ?? 0;
-      }
-      const best = [...kept.values()]
-        .sort(
-          (a, b) =>
-            Number(phraseTasks.has(b.taskId)) - Number(phraseTasks.has(a.taskId)) ||
-            Number(a.dormant) - Number(b.dormant) ||
-            b.groups - a.groups ||
-            (opts.recent ? b.activity - a.activity : 0) ||
-            b.score - a.score ||
-            b.taskId - a.taskId,
-        )
-        .slice(0, limit);
-      // The snippet comes from the section TEXT (column 3) when it matched, else
-      // from the title (column 1): a tags-column snippet is just the tag names.
-      const snippetOf = (column: number) =>
-        this.db.query<{ snippet: string }, [string, number]>(
-          `SELECT snippet(_memory_sections, ${column}, '**', '**', '\u2026', ${MEMORY_LIMITS.snippetTokens}) AS snippet
+      for (const hit of kept.values()) hit.activity = activityOf.get(hit.taskId)?.activity ?? 0;
+    }
+    const best = [...kept.values()]
+      .sort(
+        (a, b) =>
+          Number(phraseTasks.has(b.taskId)) - Number(phraseTasks.has(a.taskId)) ||
+          Number(a.dormant) - Number(b.dormant) ||
+          b.groups - a.groups ||
+          (opts.recent ? b.activity - a.activity : 0) ||
+          b.score - a.score ||
+          b.taskId - a.taskId,
+      )
+      .slice(0, limit);
+    // The snippet comes from the section TEXT (column 3) when it matched, else
+    // from the title (column 1): a tags-column snippet is just the tag names.
+    const snippetOf = (column: number) =>
+      this.db.query<{ snippet: string }, [string, number]>(
+        `SELECT snippet(_memory_sections, ${column}, '**', '**', '\u2026', ${MEMORY_LIMITS.snippetTokens}) AS snippet
              FROM _memory_sections WHERE _memory_sections MATCH ? AND rowid = ?;`,
-        );
-      const textSnippet = snippetOf(3);
-      const titleSnippet = snippetOf(1);
-      const textMatch = `text : (${match})`;
-      return best.flatMap(hit => {
-        const stream = this.streamRow(hit.taskId);
-        if (!stream) return [];
-        const matched = terms.filter((_, i) => sets[i]?.has(hit.rowid));
-        const snippet =
-          textSnippet.get(textMatch, hit.rowid)?.snippet ?? titleSnippet.get(match, hit.rowid)?.snippet ?? "";
-        const latest = this.latestLinked(hit.taskId);
-        return [{ ...stream, score: Number(hit.score.toPrecision(4)), matched, snippet, latest }];
-      });
-    })();
+      );
+    const textSnippet = snippetOf(3);
+    const titleSnippet = snippetOf(1);
+    const textMatch = `text : (${match})`;
+    return best.flatMap(hit => {
+      const stream = this.streamRow(hit.taskId);
+      if (!stream) return [];
+      const matched = terms.filter((_, i) => sets[i]?.has(hit.rowid));
+      const snippet =
+        textSnippet.get(textMatch, hit.rowid)?.snippet ?? titleSnippet.get(match, hit.rowid)?.snippet ?? "";
+      const latest = this.latestLinked(hit.taskId);
+      return [{ ...stream, score: Number(hit.score.toPrecision(4)), matched, snippet, latest }];
+    });
   }
 
   /**
    * Streams linked to a request by identifiers, never by keywords (src/memory.ts memoryRefs): the `ids` it
    * names, then the streams the `parent` author tag posted to, then those of each thread in `threads` (as
-   * author `bb-<thread>`), then streams whose sections mention a ticket key as a phrase (`LANE-8` as
-   * `lane 8`), then streams that mention a pull request in `prs` (`owner/repo#12`): a section cites its number
-   * as `#12`, `!12` or `/pull/12`, and the stream's lane is the repo's last path segment or its title or body
-   * names it. Each group is newest activity first, digests (MEMORY_LIMITS.digestLinks outgoing links, any
-   * status) after the rest in the two key groups, since a journal mentions every key of its day; a task is listed
-   * once, under its first reason.
+   * author `bb-<thread>`), then ticket keys, then qualified pull requests. For each key a literal citation
+   * outranks shorthand: a ticket phrase (`lane 8`), or a PR number (`#12`, `!12` or `/pull/12`) with the repo
+   * basename in the lane, title or body. Shorthand never overrides a conflicting qualified citation. Each
+   * tier is newest activity first, digests after the rest in the key tiers. A task is listed once.
    * Left out: tasks excluded from memory (a named id too: this is a search, not a load by id), `exclude`,
    * other lanes when `lane` filters, and `own` (the caller's own streams) for every reason but a name: a
    * request that names its own stream still gets it. At most `limit`, default MEMORY_LIMITS.linked.
    * Ensures and reconciles the index in the same transaction, like searchMemory.
    */
-  memoryLinked(
-    refs: {
-      ids?: readonly number[];
-      parent?: string;
-      threads?: readonly string[];
-      tickets?: readonly string[];
-      prs?: readonly string[];
-    },
-    opts: { exclude?: readonly number[]; own?: readonly number[]; lane?: string; limit?: number } = {},
-  ): MemoryHit[] {
+  memoryLinked(refs: LinkedMemoryRefs, opts: LinkedMemoryOptions = {}): MemoryHit[] {
+    return this.withPreparedMemory(() => this.linkedMemoryFromIndex(refs, opts));
+  }
+
+  private linkedMemoryFromIndex(refs: LinkedMemoryRefs, opts: LinkedMemoryOptions): MemoryHit[] {
     const limit = clampInt(opts.limit ?? MEMORY_LIMITS.linked, 1, MEMORY_LIMITS.maxHits);
     const skip = new Set(opts.exclude ?? []);
     const own = new Set(opts.own ?? []);
-    return this.db.transaction((): MemoryHit[] => {
-      this.ensureMemoryIndex();
-      this.reconcileMemoryIndex();
-      const out: MemoryHit[] = [];
-      const full = (): boolean => out.length >= limit;
-      const add = (row: MemoryStreamRow | null, via: MemoryLink): void => {
-        if (!row || full() || skip.has(row.id) || row.memory_excluded) return;
-        if ((opts.lane && row.lane !== opts.lane) || (via.kind !== "named" && own.has(row.id))) return;
-        skip.add(row.id);
-        out.push({ ...row, score: 0, matched: [], snippet: "", latest: this.latestLinked(row.id), via });
-      };
-      for (const id of refs.ids ?? []) if (!full()) add(this.streamRow(id), { kind: "named", key: String(id) });
-      // The widest page, so streams left out above (shown, own, another lane) never hide older ones.
-      const byAuthor = (author: string, via: MemoryLink): void => {
-        for (const row of full() ? [] : this.memoryStreams({ author, limit: 50 })) add(row, via);
-      };
-      if (refs.parent) byAuthor(refs.parent, { kind: "parent", key: refs.parent });
-      for (const thread of refs.threads ?? []) byAuthor(`bb-${thread}`, { kind: "thread", key: thread });
-      const mentioning = this.db.query<{ id: number }, [string]>(
-        `SELECT t.id FROM tasks t LEFT JOIN _body_edits e ON e.task_id = t.id
-          WHERE t.id IN (SELECT task_id FROM _memory_sections WHERE _memory_sections MATCH ?)
-          ORDER BY (SELECT COUNT(*) FROM _memory_links WHERE task_id = t.id) >= ${MEMORY_LIMITS.digestLinks},
-                   ${ACTIVITY_SQL} DESC, t.id DESC LIMIT 50;`,
-      );
-      for (const ticket of refs.tickets ?? []) {
-        if (full()) break;
-        const phrase = quoteTerm(ticket.toLowerCase().split("-").join(" "));
-        for (const { id } of mentioning.all(phrase)) add(this.streamRow(id), { kind: "ticket", key: ticket });
-      }
-      const sectionsOf = this.db.query<{ title: string; text: string }, [number]>(
-        `SELECT title, text FROM _memory_sections WHERE rowid BETWEEN
-           (SELECT first_rowid FROM _memory_section_map WHERE task_id = ?1)
-           AND (SELECT last_rowid FROM _memory_section_map WHERE task_id = ?1);`,
-      );
-      // No row cap here: a short number such as `#5` is a common token, and the repo filter is what narrows it.
-      const naming = this.db.query<{ id: number; lane: string; title: string; body: string | null }, [string, string]>(
-        `SELECT t.id, t.lane, t.title, t.body FROM tasks t LEFT JOIN _body_edits e ON e.task_id = t.id
+    const out: MemoryHit[] = [];
+    const full = (): boolean => out.length >= limit;
+    const add = (row: MemoryStreamRow | null, via: MemoryLink): void => {
+      if (!row || full() || skip.has(row.id) || row.memory_excluded) return;
+      if ((opts.lane && row.lane !== opts.lane) || (via.kind !== "named" && own.has(row.id))) return;
+      skip.add(row.id);
+      out.push({ ...row, score: 0, matched: [], snippet: "", latest: this.latestLinked(row.id), via });
+    };
+    for (const id of refs.ids ?? []) if (!full()) add(this.streamRow(id), { kind: "named", key: String(id) });
+    // The widest page, so streams left out above (shown, own, another lane) never hide older ones.
+    const byAuthor = (author: string, via: MemoryLink): void => {
+      for (const row of full() ? [] : this.memoryStreams({ author, limit: 50 })) add(row, via);
+    };
+    if (refs.parent) byAuthor(refs.parent, { kind: "parent", key: refs.parent });
+    for (const thread of refs.threads ?? []) byAuthor(`bb-${thread}`, { kind: "thread", key: thread });
+    if (full() || !(refs.tickets?.length || refs.prs?.length)) return out;
+
+    type Candidate = { id: number; lane: string; title: string; body: string | null };
+    const mentioning = this.db.query<Candidate, [string, string | null, string | null, string]>(
+      `SELECT t.id, t.lane, t.title, t.body FROM tasks t LEFT JOIN _body_edits e ON e.task_id = t.id
           WHERE t.id IN (SELECT task_id FROM _memory_sections WHERE _memory_sections MATCH ?1)
-            AND (lower(t.lane) = ?2 OR instr(lower(t.title || char(10) || COALESCE(t.body, '')), ?2) > 0)
+            AND (?2 IS NULL OR t.lane = ?2)
+            AND (?3 IS NULL OR lower(t.lane) = ?3 OR t.id IN (
+              SELECT task_id FROM _memory_sections WHERE _memory_sections MATCH ?4
+            ))
           ORDER BY (SELECT COUNT(*) FROM _memory_links WHERE task_id = t.id) >= ${MEMORY_LIMITS.digestLinks},
                    ${ACTIVITY_SQL} DESC, t.id DESC;`,
-      );
-      for (const key of refs.prs ?? []) {
-        const pr = /^(.+)#(\d+)$/.exec(key);
-        if (full() || !pr?.[1] || !pr[2]) continue;
-        const repo = (pr[1].split("/").pop() ?? "").toLowerCase();
-        if (!repo) continue;
-        const escaped = repo.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
-        const word = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "u");
-        // The number alone is a plain token; only a `#12`, `!12` or `/pull/12` beside it cites the pull request.
-        const cites = new RegExp(`(?:#|!|/pulls?/|/merge_requests/)${pr[2]}(?![\\p{L}\\p{N}])`, "u");
-        for (const row of naming.all(quoteTerm(pr[2]), repo)) {
-          if (full()) break;
-          const names = row.lane.toLowerCase() === repo || word.test(`${row.title}\n${row.body ?? ""}`.toLowerCase());
-          if (names && sectionsOf.all(row.id).some(s => cites.test(s.title) || cites.test(s.text))) {
-            add(this.streamRow(row.id), { kind: "pr", key });
-          }
-        }
+    );
+    const log = this.db.query<{ summary: string }, [number]>(MEMORY_UPDATE_SUMMARIES_SQL);
+    const indexedText = this.db.query<{ text: string }, [number]>(
+      `SELECT text FROM _memory_sections WHERE rowid BETWEEN
+         (SELECT first_rowid FROM _memory_section_map WHERE task_id = ?1)
+         AND (SELECT last_rowid FROM _memory_section_map WHERE task_id = ?1);`,
+    );
+    function* sources(row: Candidate) {
+      yield row.title.normalize("NFKC");
+      if (row.body) yield row.body.normalize("NFKC");
+      for (const { summary } of log.all(row.id)) yield summary.normalize("NFKC");
+    }
+    const byKey = (
+      via: MemoryLink,
+      candidates: Iterable<Candidate>,
+      classify: (row: Candidate) => "exact" | "shorthand" | undefined,
+    ): void => {
+      const shorthand: number[] = [];
+      // Don't stop at a fixed candidate page: recent weaker mentions could hide the exact citation.
+      for (const row of candidates) {
+        if (skip.has(row.id) || own.has(row.id)) continue;
+        const match = classify(row);
+        if (match === "exact") add(this.streamRow(row.id), via);
+        if (full()) return;
+        if (match === "shorthand" && shorthand.length < limit) shorthand.push(row.id);
       }
-      return out;
-    })();
+      for (const id of shorthand) if (!full()) add(this.streamRow(id), via);
+    };
+    for (const ticket of refs.tickets ?? []) {
+      if (full()) break;
+      const key = ticket.toUpperCase();
+      const [, prefix, number] = /^([A-Z][A-Z0-9]*)-(\d+)$/.exec(key) ?? [];
+      if (!prefix || !number) continue;
+      const phrase = quoteTerm(`${prefix} ${number}`);
+      const startsTicket = `${prefix}(?:-|\\s+)`;
+      const marker = new RegExp(`${startsTicket}\\d`, "iu");
+      const cites = new RegExp(`(?<![\\p{L}\\p{N}_-])${startsTicket}${number}(?![\\p{L}\\p{N}_]|[-.,]\\d)`, "iu");
+      const otherTicket = `${prefix}-`;
+      byKey({ kind: "ticket", key: ticket }, mentioning.all(phrase, opts.lane || null, null, phrase), row => {
+        let conflicting = false;
+        let shorthand = false;
+        for (const text of sources(row)) {
+          if (!marker.test(text)) continue;
+          const { prose, tickets } = memoryKeys(text);
+          if (tickets.has(key)) return "exact";
+          for (const other of tickets) conflicting ||= other.startsWith(otherTicket);
+          shorthand ||= cites.test(prose);
+        }
+        return !conflicting && shorthand ? "shorthand" : undefined;
+      });
+    }
+    for (const key of refs.prs ?? []) {
+      if (full()) break;
+      const pr = /^(.+)#(\d+)$/.exec(key);
+      if (!pr?.[1] || !pr[2]) continue;
+      const repo = (pr[1].split("/").pop() ?? "").toLowerCase();
+      if (!repo) continue;
+      const canonical = key.toLowerCase();
+      const suffix = `/${repo}#${pr[2]}`;
+      const escaped = repo.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
+      const word = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu");
+      const citation = "(?:[#!]|/(?:pulls?|merge_requests)/)";
+      const cites = new RegExp(`${citation}${pr[2]}(?![\\p{L}\\p{N}_])`, "iu");
+      // memoryKeys rounds unsafe integers, so their written digits may differ from the canonical key.
+      const digits = Number.isSafeInteger(Number(pr[2])) ? `0*${pr[2]}(?!\\d)` : "\\d";
+      const marker = new RegExp(`${citation}${digits}`, "i");
+      const candidates = mentioning.all(quoteTerm(pr[2]), opts.lane || null, repo, quoteTerm(repo));
+      byKey({ kind: "pr", key }, candidates, row => {
+        // Sections preserve whole lines. Use them only to rule out misses; parse the original fields for fences.
+        if (
+          !marker.test(row.title.normalize("NFKC")) &&
+          !indexedText.all(row.id).some(({ text }) => marker.test(text.normalize("NFKC")))
+        )
+          return;
+        let conflicting = false;
+        let shorthand = false;
+        for (const text of sources(row)) {
+          if (!marker.test(text)) continue;
+          const { barePrProse, prs } = memoryKeys(text);
+          if (prs.has(canonical)) return "exact";
+          for (const other of prs.keys()) conflicting ||= other.endsWith(suffix);
+          shorthand ||= cites.test(barePrProse);
+        }
+        const namesRepo = row.lane.toLowerCase() === repo || word.test(`${row.title}\n${row.body ?? ""}`);
+        return !conflicting && namesRepo && shorthand ? "shorthand" : undefined;
+      });
+    }
+    return out;
   }
 
   /**

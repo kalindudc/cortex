@@ -11,6 +11,7 @@ import {
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { createFakeCortex, type FakeCortex, type FakeFixture, type FakeTask } from "./fake-cortex";
 import type { MemoryView } from "./memory";
+import { PENDING_MENTION_PROVIDER } from "./pending-context-contract";
 import plugin, {
   boundInstructionsFor,
   combinedRecall,
@@ -220,9 +221,9 @@ async function setup(
   const request = (
     threadId: string,
     text: string,
-    over: { provider?: string; initiator?: string; first?: boolean; agentOnly?: boolean } = {},
+    over: { provider?: string; initiator?: string; first?: boolean; agentOnly?: boolean; mentions?: unknown[] } = {},
   ) => {
-    const part = { type: "text", text, mentions: [], ...(over.agentOnly ? { visibility: "agent-only" } : {}) };
+    const part = { type: "text", text, mentions: over.mentions ?? [], ...(over.agentOnly ? { visibility: "agent-only" } : {}) };
     const target = { kind: over.first ? "thread-start" : "new-turn" };
     push(threadId, "client/turn/requested", { input: [part], initiator: over.initiator ?? "user", target });
     const providerId = over.provider ?? "codex";
@@ -1538,6 +1539,12 @@ describe("fold checkpoint", () => {
   });
 });
 
+const pill = (label: string, start = 0, pluginId = "cortex") => ({
+  start,
+  end: start + `@${label}`.length,
+  resource: { kind: "plugin", pluginId, itemId: `${PENDING_MENTION_PROVIDER}:f2eb4ab7-a336-4216-938d-9c09724ec079`, label },
+});
+
 describe("save turn", () => {
   test("a writer request that changed three files and saved nothing gets ONE agent-only checkpoint turn", async () => {
     const s = await setup({ fixture: noStreams() });
@@ -1572,6 +1579,16 @@ describe("save turn", () => {
     // bb can go idle again without a new request (an environment restore).
     await s.idle(THREAD);
     expect(s.sent).toHaveLength(1);
+  });
+
+  test.each(["Fix the parser regression", ""])("an attach checkpoint uses only the ask (%j), never the pill", async ask => {
+    const s = await setup({ fixture: noStreams() });
+    const label = "Cortex: 2 changes to the Basalt Workshop brief";
+    await s.request(THREAD, `${ask}@${label}`, { first: true, mentions: [pill(label, ask.length)] });
+    await s.finish(THREAD, THREE_FILES);
+    const lookups = s.argvs().filter(argv => argv[1] === "context" && argv.includes("--no-primer") && argv.includes("--limit=3"));
+    expect(lookups).toEqual(ask ? [["memory", "context", "--json", "--no-primer", `--author=bb-${THREAD}`, `--query=${ask}`, "--limit=3"]] : []);
+    expect(s.sent.map(send => send.mode)).toEqual(["start"]);
   });
 
   test("no checkpoint after a memory write, for a reader, child, queued, interrupted or unseen request", async () => {
@@ -1777,6 +1794,36 @@ describe("matching tasks", () => {
     const view = await memoryOf(s, THREAD);
     expect(view?.inContext).toEqual([{ id: 7, via: "prompt", query: "continue the parser work" }]);
     expect(view?.stats).toMatchObject({ prompts: 1, lookups: 1, chars: 4 });
+  });
+
+  test("the trailing New thread Cortex pill contributes no words to the actual lookup", async () => {
+    const s = await setup({ fixture: hitsFixture() });
+    const ask = "Fix the 🌱 parser regression";
+    const label = "Cortex: 2 changes to the amber basalt cedar delta elm fir granite hazel iris jade kelp lime maple nutmeg oak pine quartz brief";
+    await s.request(THREAD, `${ask}@${label}`, { first: true, mentions: [pill(label, ask.length)] });
+    expect(lookups(s)[0]?.argv.at(-1)).toBe(`--query=${ask}`);
+    expect((await memoryOf(s, THREAD))?.inContext).toEqual([{ id: 7, via: "prompt", query: ask }]);
+  });
+
+  test.each(["unmarked", "another plugin", "stale offset"])("keeps identical prose when the pill is %s", async (variant) => {
+    const s = await setup({ fixture: hitsFixture() });
+    const label = "Cortex: 2 changes to the Parser brief";
+    const raw = `@${label}\nFix the parser regression`;
+    const mentions = variant === "unmarked"
+      ? []
+      : [pill(label, variant === "stale offset" ? 1 : 0, variant === "another plugin" ? "other" : "cortex")];
+    await s.request(THREAD, raw, { first: true, mentions });
+    expect(lookups(s)[0]?.argv.at(-1)).toBe(`--query=${raw}`);
+  });
+
+  test("a Cortex pill cannot supply a query or create a new cue when removed", async () => {
+    const s = await setup({ fixture: hitsFixture() });
+    const label = "Cortex: 2 changes to the Parser brief";
+    await s.request(THREAD, `@${label}`, { first: true, mentions: [pill(label)] });
+    await s.finish(THREAD);
+    await s.request(THREAD, `what @${label} was the parser fix`, { mentions: [pill(label, "what ".length)] });
+    expect(lookups(s)).toEqual([]);
+    expect(s.sent).toEqual([]);
   });
 
   test("a later request looks up only with a recall cue, with three hits and the seen tasks excluded", async () => {

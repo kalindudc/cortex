@@ -2,6 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { CortexRunner } from "./cli";
 import type { MemoryMode, MemoryTracker } from "./memory";
+import { pendingIdSchema, PENDING_MENTION_PROVIDER } from "./pending-context-contract";
 import type { CortexRealtimeChannel, CortexState } from "./state";
 import type { Workstreams } from "./workstreams";
 
@@ -47,8 +48,8 @@ const FOCUS_COMMAND = /\bcortex\s+(?:edit|update|mv)\s+(\d+)\b/g;
 const MEMORY_WRITE = /\bcortex\s+(?:edit|add|update)\b/;
 
 export type EventRow = { seq: number; type: string; createdAt: number; data: unknown };
-/** A request as bb recorded it: its row, the user's text and who sent it. */
-export type RequestStart = { seq: number; createdAt: number; text: string; initiator: string; first: boolean };
+/** A request as bb recorded it, with separate lookup text only when our composer pill was removed. */
+export type RequestStart = { seq: number; createdAt: number; text: string; lookupText?: string; initiator: string; first: boolean };
 /** The thread that started this one: a minion's parent, or the owner of a workflow agent; null for a thread a person started. */
 export function startedBy(thread: { parentThreadId: string | null; lifecycleOwnerThreadId?: string | null }) {
   return thread.parentThreadId ?? thread.lifecycleOwnerThreadId ?? null;
@@ -65,7 +66,17 @@ const requestSchema = z.object({
   initiator: z.string(),
   target: z.object({ kind: z.string() }),
 });
-const textPartSchema = z.object({ type: z.literal("text"), text: z.string(), visibility: z.string().optional() });
+const textPartSchema = z.object({
+  type: z.literal("text"),
+  text: z.string(),
+  visibility: z.string().optional(),
+  mentions: z.unknown().optional(),
+});
+const pillMentionSchema = z.object({
+  start: z.number().int().nonnegative(),
+  end: z.number().int().positive(),
+  resource: z.object({ kind: z.literal("plugin"), pluginId: z.string(), itemId: z.string(), label: z.string().min(1) }),
+});
 const itemSchema = z.object({
   item: z.discriminatedUnion("type", [
     z.object({ type: z.literal("fileChange"), status: z.string(), changes: z.array(z.object({ path: z.string() })) }),
@@ -84,24 +95,53 @@ function contentWords(text: string): number {
   return (text.match(/[\p{L}\p{N}]{3,}/gu) ?? []).length;
 }
 
+function withoutPendingPill({ text, mentions }: z.infer<typeof textPartSchema>, pluginId: string): string {
+  if (!Array.isArray(mentions)) return text;
+  const prefix = `${PENDING_MENTION_PROVIDER}:`;
+  for (const mention of mentions) {
+    const parsed = pillMentionSchema.safeParse(mention);
+    if (!parsed.success) continue;
+    const { start, end, resource } = parsed.data;
+    if (
+      resource.pluginId !== pluginId ||
+      !resource.itemId.startsWith(prefix) ||
+      !pendingIdSchema.safeParse(resource.itemId.slice(prefix.length)).success ||
+      end > text.length ||
+      text.slice(start, end) !== `@${resource.label}`
+    ) continue;
+    return `${text.slice(0, start)} ${text.slice(end)}`.trim();
+  }
+  return text;
+}
+
+function queryWindow(text: string): string {
+  // Leading dashes and whitespace carry no terms, and a dash-leading value would read as a flag.
+  return text.replace(/^[\s-]+/, "").slice(0, TURN_LIMITS.queryChars);
+}
+
 /** The request a `client/turn/requested` row records; null for any other row or shape. */
-export function readStart(row: EventRow): RequestStart | null {
+export function readStart(row: EventRow, pluginId: string): RequestStart | null {
   if (row.type !== "client/turn/requested") return null;
   const parsed = requestSchema.safeParse(row.data);
   if (!parsed.success) return null;
-  const text = parsed.data.input
-    .flatMap(part => {
-      const parsedPart = textPartSchema.safeParse(part);
-      return parsedPart.success && parsedPart.data.visibility !== "agent-only" ? [parsedPart.data.text] : [];
-    })
-    .join("\n")
-    // Leading dashes and whitespace carry no terms, and a dash-leading value would read as a flag.
-    .replace(/^[\s-]+/, "")
-    .slice(0, TURN_LIMITS.queryChars);
+  const visible: string[] = [];
+  const withoutPills: string[] = [];
+  let stripped = false;
+  for (const part of parsed.data.input) {
+    const input = textPartSchema.safeParse(part);
+    if (!input.success || input.data.visibility === "agent-only") continue;
+    const clean = withoutPendingPill(input.data, pluginId);
+    visible.push(input.data.text);
+    withoutPills.push(clean);
+    stripped ||= clean !== input.data.text;
+  }
+  const text = queryWindow(visible.join("\n"));
+  const lookupText = stripped ? queryWindow(withoutPills.join("\n")) : text;
   return {
     seq: row.seq,
     createdAt: row.createdAt,
     text,
+    ...(lookupText !== text ? { lookupText } : {}),
     initiator: parsed.data.initiator,
     first: parsed.data.target.kind === "thread-start",
   };
@@ -114,8 +154,9 @@ export function readStart(row: EventRow): RequestStart | null {
 export function hitLimit(s: { mode: MemoryMode; providerId: string; start: RequestStart }): number | null {
   const { mode, providerId, start } = s;
   if (mode === "off" || !STEER_PROVIDERS.has(providerId) || start.initiator !== "user") return null;
-  if (PLUGIN_HEADER.test(start.text)) return null;
-  if (contentWords(start.text) < 2 || !(start.first || RECALL_CUE.test(start.text))) return null;
+  const eligible = (text: string) => !PLUGIN_HEADER.test(text) && contentWords(text) >= 2 && (start.first || RECALL_CUE.test(text));
+  // Removing a decoration may leave no ask, but it must not make a previously ineligible request eligible.
+  if (!eligible(start.text) || (start.lookupText !== undefined && !eligible(start.lookupText))) return null;
   return mode === "write" && start.first ? TURN_LIMITS.firstHits : TURN_LIMITS.laterHits;
 }
 
@@ -329,6 +370,7 @@ export function registerMemoryTurns(
         .get(threadId)
         ?.view.inContext.filter(entry => entry.via !== "summary")
         .map(entry => entry.id) ?? [];
+    const query = start.lookupText ?? start.text;
     const args = [
       "memory",
       "context",
@@ -337,7 +379,7 @@ export function registerMemoryTurns(
       `--author=bb-${threadId}`,
       `--limit=${limit}`,
       `--load-hint=${LOAD_HINT}`,
-      `--query=${start.text}`,
+      `--query=${query}`,
     ];
     if (parent !== null) args.push(`--parent=bb-${parent}`);
     if (seen.length > 0) args.push(`--exclude=${seen.join(",")}`);
@@ -365,7 +407,7 @@ export function registerMemoryTurns(
       bb.log.warn(`steering matching tasks into ${threadId} failed: ${message(err)}`);
       return;
     }
-    tracker.matched(threadId, out.hits.map(hit => hit.id), start.text, out.hitsText.length, ms);
+    tracker.matched(threadId, out.hits.map(hit => hit.id), query, out.hitsText.length, ms);
     changed(threadId);
   }
 
@@ -461,7 +503,8 @@ export function registerMemoryTurns(
       ? [...(entry.reports?.values() ?? [])] : [];
     if (kind === null && (reports.length === 0 || await hasQueued())) return;
     let candidates = "";
-    if (kind === "attach" && contentWords(start.text) >= 2) {
+    const query = start.lookupText ?? start.text;
+    if (kind === "attach" && contentWords(start.text) >= 2 && (query === start.text || contentWords(query) >= 2)) {
       try {
         const { cwd } = await state.locate(threadId);
         const args = [
@@ -470,7 +513,7 @@ export function registerMemoryTurns(
           "--json",
           "--no-primer",
           `--author=bb-${threadId}`,
-          `--query=${start.text}`,
+          `--query=${query}`,
           `--limit=${TURN_LIMITS.candidates}`,
         ];
         const parent = startedBy(thread);
@@ -517,7 +560,7 @@ export function registerMemoryTurns(
         order: "desc",
         limit: "1",
       });
-      const start = rows[0] ? readStart(rows[0]) : null;
+      const start = rows[0] ? readStart(rows[0], bb.pluginId) : null;
       if (start === null || entry.marked) return;
       entry.start = start;
       const mode = await deps.modeOf(thread);

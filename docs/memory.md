@@ -90,7 +90,7 @@ Only the session you type into writes memory; headless ones (delegated agents, `
 - `cortex_recall` has a small per-request budget and answers a repeated query without searching again.
 - At most one memory checkpoint per request: a writer saved nothing and changed files or, in bb, has reports to
   fold from visible, non-draft children. See [bb memory modes and tools](bb.md#what-agents-receive).
-- Lookups grow with the number of streams, not with their updates: each task's updates are read through an index.
+- Lookups check stream revisions and read update summaries through an index for changed streams and identifier candidates.
 - Nothing leaves your machine through cortex: search runs on the local database, and hits go only to your agent.
 
 ## Under the hood
@@ -105,11 +105,10 @@ FTS5 is SQLite's full-text search engine. Its tables (`_memory_sections`, `_memo
 
 - `src/store.ts#ensureMemoryIndex` creates them on the first search or show. Why not in `migrate()`? A SQLite
   built without FTS5 then breaks only memory search, loudly, not the tracker.
-- `src/store.ts#reconcileMemoryIndex` runs inside the read's transaction and re-indexes any task whose signature
-  (its revision token, or `updated` if never stamped) changed. A hit always reflects the current task, and no
-  write path knows the index exists. The backed-up `memory_exclusions` table carries attribution, reason and time.
-  `src/store.ts#createTask` can exclude at creation; `src/store.ts#setMemoryExcluded` commits the audit with the change.
-  Why not a `no-memory` tag? Tag changes would undo exclusion silently. Attributed writes refuse an older daemon.
+- `src/store.ts#queryMemory` prepares the index once, within the transaction for both linked and lexical hits.
+  `src/store.ts#reconcileMemoryIndex` checks the revision token or `updated` for changes; writes ignore the index.
+  The backed-up `memory_exclusions` table records who excluded a task, when and why. Attributed writes refuse older
+  daemons. Why not a `no-memory` tag? Tag changes would undo exclusion silently.
 - The unit is a section (`src/memory.ts#memorySections`): body and update log split at headings and a size cap,
   each row carrying title and tags; the log skips status audits and `created` rows. Why not whole documents? Terms
   scattered across a long body qualified it for every broad query.
@@ -117,11 +116,12 @@ FTS5 is SQLite's full-text search engine. Its tables (`_memory_sections`, `_memo
 ### Lanes and ranking
 
 `src/memory.ts#memoryLane` names the repo from git's common dir in one spawn (`src/memory.ts#repoInfo`), else the
-directory. The search route in `src/server.ts` first links: `src/memory.ts#memoryRefs` reads named task ids, bb thread
-ids, ticket keys and PRs from the raw text outside fenced code, and `src/store.ts#memoryLinked` resolves them (a thread
-as its `bb-<thread>` author, a ticket as a phrase, a PR as `#N`, `!N` or its link where its repo is named; digests last)
-plus the `related` author (the bb plugin's starting thread). They lead the hits, at most `MEMORY_LIMITS.linked`, inside
-the same budget. Why not as terms? An id matches no word. Terms come from `src/memory.ts#memoryTerms`, which blanks text
+directory. `src/memory.ts#memoryRefs` reads named task ids, bb thread ids, ticket keys and PRs outside fenced code.
+The Store puts named tasks first, then the `related` author and named threads, then ticket and PR
+matches from titles, bodies and update summaries outside fenced code. Exact citations outrank shorthand. A phrase
+like `lane 8` can match unless the stream cites another ticket with that prefix. A bare PR number or link path can
+match when the repo is named and no qualified citation conflicts on basename and number. Digests rank last for keys.
+Linked hits use up to `MEMORY_LIMITS.linked` slots from the same budget. `src/memory.ts#memoryTerms` blanks text
 naming no topic (`src/memory.ts#QUERY_NOISE`: fenced code, URLs, PR keys, "review the pull request", emails, UUIDs, bb
 mentions and ids, and paths), then drops short tokens, digits, hex and generated ids (`src/memory.ts#isTermToken`) and
 `src/memory.ts#STOPWORDS`: function words and filler, never a cortex topic or command, nor a

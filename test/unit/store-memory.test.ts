@@ -679,6 +679,22 @@ describe("linked streams by identifier (Store.memoryLinked)", () => {
     expect(ids(s.memoryLinked({ tickets: ["LANE-80"] }))).toEqual([other.id]);
   });
 
+  test("an exact ticket citation outranks a newer prose fallback and rejects other punctuation", () => {
+    const s = open();
+    at(1_000);
+    const exact = s.addTask({ title: "Board LANE-8" });
+    at(2_000);
+    const fallback = s.addTask({ title: "lane 8 notes", lane: "ops", body: "Related: OTLP-12" });
+    at(3_000);
+    s.addTask({ title: "lane.8 lane/8 lane_8 LANE-8-1 LANE-8_suffix LANE-8.1" });
+    s.addTask({ title: "Board LANE-80: phase lane 8" });
+    const lookup = () => ids(s.memoryLinked({ tickets: ["LANE-8"] }));
+    expect(lookup()).toEqual([exact.id, fallback.id]);
+    expect(ids(s.memoryLinked({ tickets: ["LANE-8"] }, { lane: "ops" }))).toEqual([fallback.id]);
+    s.setMemoryExcluded(exact.id, true);
+    expect(lookup()).toEqual([fallback.id]);
+  });
+
   test("a ticket key lists a digest that mentions it after the other streams", () => {
     const s = open();
     const project = s.addTask({ title: "Loom project", lane: "infra", body: "LANE-8 is in review" });
@@ -708,6 +724,62 @@ describe("linked streams by identifier (Store.memoryLinked)", () => {
     expect(hits[0]?.via).toEqual({ kind: "pr", key: "Shopify/terraform-the-cloud#79275" });
     s.setMemoryExcluded(ledger.id, true);
     expect(ids(s.memoryLinked({ prs: ["Shopify/terraform-the-cloud#79275"] }, { limit: 5 }))).toEqual([own.id]);
+  });
+
+  test("canonical PR references outrank shorthand and conflicting full paths cannot fall back", () => {
+    const s = open();
+    at(1_000);
+    const exact = s.addTask({ title: "Follow alpha/relay#77", lane: "changes" });
+    at(2_000);
+    const shorthand = s.addTask({ title: "PR Review #77 depends on gamma/infra#77", lane: "relay" });
+    at(3_000);
+    s.addTask({ title: "Depends on https://forge.example/gamma/infra/pull/77 and gamma/infra#77", lane: "relay" });
+    s.addTask({ title: "Follow beta/relay#77", lane: "relay" });
+    s.addTask({ title: "Follow b/sub/relay!77 and b/relay#77", lane: "relay" });
+    s.addTask({ title: "PR Review #77", lane: "relay", body: "See forge.example/beta/relay/-/merge_requests/77" });
+    const prs = { prs: ["ALPHA/RELAY#77"] };
+    expect(ids(s.memoryLinked(prs, { limit: 1 }))).toEqual([exact.id]);
+    expect(ids(s.memoryLinked(prs))).toEqual([exact.id, shorthand.id]);
+    expect(ids(s.memoryLinked(prs, { lane: "relay" }))).toEqual([shorthand.id]);
+    expect(ids(s.memoryLinked(prs, { exclude: [exact.id] }))).toEqual([shorthand.id]);
+    s.editTask(exact.id, { title: "Follow beta/relay#77" });
+    expect(ids(s.memoryLinked(prs))).toEqual([shorthand.id]);
+  });
+
+  test("legacy shorthand and canonical mentions inside fenced code are not citation evidence", () => {
+    const s = open();
+    s.addTask({ title: "Review notes", lane: "relay", body: "```\nalpha/relay#77\nlane 8\nLANE-8\n```" });
+    expect(s.memoryLinked({ tickets: ["LANE-8"], prs: ["alpha/relay#77"] })).toEqual([]);
+  });
+
+  test("a normalized, zero-padded log-only citation beats a broad short-number shortlist", () => {
+    const s = open();
+    const exact = s.addTask({ title: "Batch 5 review record", lane: "changes" });
+    s.addUpdate({ task_id: exact.id, author: "pi-x", summary: "Reviewed gitlab：ALPHA／RELAY！００５" });
+    for (let i = 0; i < 120; i++) {
+      const title = i % 2 === 0 ? `step 5 part ${i}` : `PR Review #5: item ${i}`;
+      const task = s.addTask({ title, lane: "relay", body: "relay plan, phase 5" });
+      s.addUpdate({ task_id: task.id, author: "pi-x", summary: "progress 5 on relay" });
+    }
+    expect(ids(s.memoryLinked({ prs: ["alpha/relay#5"] }, { limit: 1 }))).toEqual([exact.id]);
+  });
+
+  test("PR resolution sees fresh update summaries and exclusions, not private update bodies", () => {
+    const s = open();
+    const task = s.addTask({ title: "Review record", lane: "changes" });
+    const log = s.addTask({ title: "PR Review #77", lane: "relay" });
+    const lookup = () => ids(s.memoryLinked({ prs: ["alpha/relay#77"] }));
+    expect(lookup()).toEqual([log.id]);
+    s.addUpdate({ task_id: task.id, author: "pi-x", summary: "Reviewed gitlab:ALPHA/RELAY!77" });
+    const earlier = Array.from({ length: 12 }, (_, i) => `beta/relay#${i + 1}`).join(" ");
+    s.addUpdate({ task_id: log.id, author: "pi-x", summary: `${earlier} beta/relay#077`, body: "alpha/relay#77" });
+    expect(lookup()).toEqual([task.id]);
+    s.setMemoryExcluded(task.id, true);
+    expect(lookup()).toEqual([]);
+    s.setMemoryExcluded(task.id, false);
+    expect(lookup()).toEqual([task.id]);
+    s.removeTask(task.id);
+    expect(lookup()).toEqual([]);
   });
 
   test("a merge request cited as !N or by its link path links too; a short number is found past common tokens", () => {

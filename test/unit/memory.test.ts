@@ -280,6 +280,13 @@ describe("memoryRefs", () => {
     ]);
   });
 
+  test("full PR paths keep their namespace, and legacy links without a scheme are not keywords", () => {
+    const text = "widget forge.example/g/sub/relay/-/merge_requests/77 g/sub/relay!77 b/relay#77";
+    expect(memoryRefs(text).prs).toEqual(["g/sub/relay#77", "b/relay#77"]);
+    expect(memoryTerms(text)).toEqual(["widget"]);
+    expect(memoryRefs("forge.example/g/sub/relay/-/merge_requests/77x").prs).toEqual([]);
+  });
+
   test("each kind is capped, so a pasted digest cannot run hundreds of lookups", () => {
     const many = Array.from({ length: 40 }, (_, i) => `@${i + 1}`).join(" ");
     expect(memoryRefs(many).ids).toEqual(Array.from({ length: 10 }, (_, i) => i + 1));
@@ -295,7 +302,7 @@ describe("memoryRefs", () => {
   test("ticket keys are uppercase KEY-N, never standards, versions or a CVE's year", () => {
     const text =
       "LANE-8 and OTLP-12 (LANE-8 again); not lane-8, UTF-8, SHA-256, GPT-5, CVE-2024-1234, X-1, X86-64, Q3-2024, " +
-      "PEP-8, COVID-19, AES-256, IEEE-754, SOC-2, CWE-79, ECMA-262 or ARM-64";
+      "PEP-8, COVID-19, AES-256, IEEE-754, SOC-2, CWE-79, ECMA-262, ARM-64 or LANE-8.1";
     expect(memoryRefs(text).tickets).toEqual(["LANE-8", "OTLP-12"]);
     expect(memoryRefs("fix the mouse wheel")).toEqual({ ids: [], threads: [], tickets: [], prs: [] });
   });

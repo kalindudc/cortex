@@ -2,6 +2,14 @@
 
 Cortex follows [semantic versioning](https://semver.org). Each release has a section below, newest first.
 
+## Unreleased
+
+- **Memory finds the right pull request.** An exact repository and pull request number take priority over shorthand,
+  so another repository with the same name and number is not mistaken for the one you named. Exact ticket keys
+  also take priority over shorthand. A lookup that combines references and keywords prepares the index only once.
+- **BB searches the ask, not the Cortex context label.** The label on the New thread context pill no longer takes
+  up the search's word budget. This also applies when a save turn looks for an existing note to attach to.
+
 ## 0.110.3 - 2026-11-24
 
 - **`cortex_note` can save from a thread without a lane.** A thread in a personal workspace, with no git checkout

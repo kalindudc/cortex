@@ -138,10 +138,10 @@ and knowledge only through the CLI. `src/bbPluginSource.ts` embeds it at build t
 - `cli.ts` validates CLI output, `state.ts` caches links, checks and primers, and `watch.ts` invalidates reads.
   `memory-writes.ts` caps hourly writes; `memory-write-store.ts` stores lane slots and exact replay receipts.
 - `draft-service.ts` owns durable helper intent and recovery; `draft-validation.ts` verifies sources and suggestions.
-- `memory-threads.ts` counts only visible children by parent or lifecycle owner. `turns.ts` keeps cued/first-user
-  lookup and the starting-thread path for children. One save turn may follow a successful writer request with no
-  memory write or queued message. File changes take priority over folding; `integrations/bb/turns.ts#TURN_LIMITS`
-  bounds pending report ids and lengths and sets the fold cooldown. Workstream routing leaves ordinary ranking alone.
+- `memory-threads.ts` counts only visible children by parent or lifecycle owner. `turns.ts` keeps first-user and cued
+  lookups and the starting-thread path for children. Matching and save candidates skip the marked Cortex pill, not ordinary prose.
+  A successful writer can get one save turn when no memory was written and no message is queued. File changes take
+  priority over folding; `integrations/bb/turns.ts#TURN_LIMITS` bounds reports and cooldown. Workstream routing leaves ranking alone.
 - `app.tsx`, `ui/` and `panel/` use host UI and theme. Shared reads use public host identity, not per-hook RPC clients;
   only affected views refresh, preserving successful content and in-progress edits.
 

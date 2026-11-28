@@ -22,13 +22,11 @@ import {
 import { backupNotificationInput, createBackup, defaultBackupPath } from "./backup.ts";
 import { createEventPublisher, type EventKind, type EventPublisher } from "./events.ts";
 import { CONTROL_PATHS, INSTANCE_HEADER, PREFER_VERSIONED } from "./api.ts";
-import { MEMORY_LIMITS, memoryPhrases, memoryRefs, memoryTerms, recencyIntent } from "./memory.ts";
 import type {
   BlockedTransition,
   DaemonIdentity,
   HealthResponse,
   LaneStateSnapshot,
-  MemorySearchResult,
   NotificationChange,
   PostUpdateResult,
   ReadyPayload,
@@ -854,9 +852,6 @@ export function buildApp(store: Store, runtime: DaemonRuntime = createRuntime())
   });
 
   // ---------- memory ----------
-  // Agent memory: ranked recall over the derived FTS5 index and bodiless
-  // stream rows carrying `synced` (the last BODY change). Reads only; the
-  // index is created and reconciled inside Store.searchMemory.
   const positiveInt = (raw: string | undefined): number | undefined | null => {
     if (raw === undefined || raw === "") return undefined;
     return /^[1-9][0-9]*$/.test(raw) ? Number(raw) : null;
@@ -889,27 +884,17 @@ export function buildApp(store: Store, runtime: DaemonRuntime = createRuntime())
         return c.json({ error: (e as Error).message }, 400);
       }
     }
-    // Recency words leave the terms and only re-order equally covered hits.
-    const { terms, recent } = recencyIntent(memoryTerms(q));
-    const phrases = memoryPhrases(q);
     try {
-      const cap = Math.min(limit ?? MEMORY_LIMITS.hits, MEMORY_LIMITS.maxHits);
-      // The caller's own streams are already its work: never a keyword hit, and linked only when it names one.
-      const own = authors.self ? store.memoryStreams({ author: authors.self, limit: 50 }).map(row => row.id) : [];
-      // Identifiers link exactly, so they come first and share the hit budget.
-      const refs = { ...memoryRefs(q), parent: authors.related };
-      const linked =
-        refs.parent || refs.ids.length + refs.threads.length + refs.tickets.length + refs.prs.length > 0
-          ? store.memoryLinked(refs, { exclude, own, lane, limit: Math.min(cap, MEMORY_LIMITS.linked) })
-          : [];
-      const left = cap - linked.length;
-      const shown = [...(exclude ?? []), ...own, ...linked.map(hit => hit.id)];
-      const matched =
-        terms.length > 0 && left > 0 && c.req.query("linkedOnly") !== "1"
-          ? store.searchMemory(terms, { lane, boost, limit: left, exclude: shown, recent, phrases })
-          : [];
-      const body: MemorySearchResult = { terms, recent, hits: [...linked, ...matched] };
-      return c.json(body);
+      return c.json(
+        store.queryMemory(q, {
+          lane,
+          boost,
+          limit,
+          exclude,
+          ...authors,
+          linkedOnly: c.req.query("linkedOnly") === "1",
+        }),
+      );
     } catch (err) {
       return c.json({ error: `memory search unavailable: ${(err as Error).message}` }, 500);
     }

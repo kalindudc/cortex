@@ -94,13 +94,14 @@ const FENCED_CODE = /```[\s\S]*?(?:```|$)/g;
 /** A forge key such as `github:owner/repo#12` or `gitlab:group/project!42`; group 1 = repo path, 2 = number. */
 const FORGE_KEY = /(?<![\p{L}\p{N}_./-])[a-z][a-z0-9-]*:([\w.-]+(?:\/[\w.-]+)+)[#!](\d+)(?![\p{L}\p{N}_])/giu;
 /**
- * A bare `owner/repo#12`; group 1 = repo path, 2 = number. Never a file anchor (`src/memory.ts#12`) or a pair like
- * `I/O#3` or `24/7#1`: the owner has two characters or more and the repo a letter, not a file extension at its end.
+ * A bare `owner/repo#12` or `group/subgroup/repo!42`; group 1 = repo path, 2 = number. Never a file anchor
+ * (`src/memory.ts#12`) or a pair like `I/O#3` or `24/7#1`: the repo has a letter and no file extension at its end.
  */
 const REPO_KEY =
-  /(?<![\p{L}\p{N}_./:-])([\w.-]{2,}\/[\w.-]*[A-Za-z][\w.-]*)(?<!\.[A-Za-z]{1,5})#(\d+)(?![\p{L}\p{N}_])/gu;
-/** A pull or merge request URL; group 1 = repo path, 2 = number. */
-const PR_URL = /\bhttps?:\/\/[^\s/]+\/((?:[\w.-]+\/)+?[\w.-]+)\/(?:-\/)?(?:pull|pulls|merge_requests)\/(\d+)/giu;
+  /(?<![\p{L}\p{N}_./:-])(?![\w.-]\/[\w.-][#!])((?:[\w.-]+\/)+(?=[\w.-]*[A-Za-z])[\w.-]+)(?<!\.[A-Za-z]{1,5})[#!](\d+)(?![\p{L}\p{N}_])/gu;
+/** A pull or merge request URL, including older notes that omit the scheme; group 1 = repo path, 2 = number. */
+const PR_URL =
+  /(?<![\p{L}\p{N}_./-])(?:https?:\/\/[^\s/]+|(?:[\w-]+\.)+[a-z]{2,}(?::\d+)?)\/((?:[\w.-]+\/)+?[\w.-]+)\/(?:-\/)?(?:pull|pulls|merge_requests)\/(\d+)(?![\p{L}\p{N}_])/giu;
 
 /**
  * Prompt text that names no topic: a leading checkout path spent the whole
@@ -114,6 +115,7 @@ const PR_URL = /\bhttps?:\/\/[^\s/]+\/((?:[\w.-]+\/)+?[\w.-]+)\/(?:-\/)?(?:pull|
 const QUERY_NOISE: readonly RegExp[] = [
   FENCED_CODE,
   /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]*/gi, // URLs, any scheme
+  PR_URL, // older pull or merge request links without a scheme
   FORGE_KEY, // memoryRefs links the pull request instead
   REPO_KEY,
   /\breview\s+(?:the|this)\s+(?:pull|merge)[\s-]+requests?\b/gi, // names no topic: every PR review says it
@@ -185,7 +187,7 @@ const CORTEX_ID = new RegExp(
 /** bb thread ids anywhere, thread-storage paths included: `thr_` and 6 to 40 lowercase letters or digits. */
 const THREAD_ID = /(?<![\p{L}\p{N}])thr_[0-9a-z]{6,40}(?![\p{L}\p{N}_])/gu;
 /** Ticket keys such as `LANE-8` or `OTLP-12`: two capital letters first, so never `X86-64` or `Q3-2024`. */
-const TICKET = /(?<![\p{L}\p{N}_-])([A-Z]{2}[A-Z0-9]{0,8})-(\d{1,5})(?![\p{L}\p{N}_]|-\d)/gu;
+const TICKET = /(?<![\p{L}\p{N}_-])([A-Z]{2}[A-Z0-9]{0,8})-(\d{1,5})(?![\p{L}\p{N}_]|[-.,]\d)/gu;
 /** Standards, versions and names that look like ticket keys (`UTF-8`, `SHA-256`, `GPT-5`, `COVID-19`). */
 const NOT_TICKETS: ReadonlySet<string> = new Set(
   "UTF SHA HTTP HTTPS TLS SSL ISO RFC GPT ES MD PEP AES IEEE SOC CWE CVE ECMA ARM WCAG COVID RSA TCP IP".split(" "),
@@ -193,30 +195,40 @@ const NOT_TICKETS: ReadonlySet<string> = new Set(
 /** At most this many identifiers of each kind per request: enough to fill MEMORY_LIMITS.linked after misses. */
 const REFS_PER_KIND = 10;
 
+/** The same ticket and full pull request keys in queries and cited text. Only queries cap the number of keys. */
+export function memoryKeys(text: string) {
+  const prose = text.normalize("NFKC").replace(FENCED_CODE, " ");
+  const tickets = new Set<string>();
+  for (const m of prose.matchAll(TICKET)) if (!NOT_TICKETS.has(m[1] ?? "")) tickets.add(m[0]);
+  const prs = new Map<string, string>();
+  const matches = [...prose.matchAll(FORGE_KEY), ...prose.matchAll(REPO_KEY), ...prose.matchAll(PR_URL)];
+  // A qualified citation must not double as a bare number for a different repo.
+  let barePrProse = "";
+  let end = 0;
+  for (const m of matches.sort((a, b) => a.index - b.index)) {
+    const key = `${m[1]}#${Number(m[2])}`;
+    if (!prs.has(key.toLowerCase())) prs.set(key.toLowerCase(), key);
+    if (m.index >= end) barePrProse += `${prose.slice(end, m.index)} `;
+    end = Math.max(end, m.index + m[0].length);
+  }
+  return { prose, tickets, prs, barePrProse: barePrProse + prose.slice(end) };
+}
+
 /**
  * The identifiers in raw request text, each kind deduped in first-seen order
  * and capped at REFS_PER_KIND: task ids (`@657` by the ref grammar,
  * `cortex 657`, `cortex show 657`, `cortex task 657`), bb thread ids
  * (`@thread:thr_…` or a thread-storage path), ticket keys (`LANE-8`) and pull
  * requests as `<repo path>#<number>` (from a forge key, `owner/repo#12` or a
- * pull or merge request URL). They resolve exactly, so they read the text
- * before QUERY_NOISE blanks the paths, URLs and mentions that carry them;
- * only fenced code, a pasted log or body, is left out.
+ * pull or merge request URL). Read before QUERY_NOISE blanks the paths,
+ * URLs and mentions that carry them; only fenced code is left out.
  */
 export function memoryRefs(text: string): MemoryRefs {
-  const raw = text.normalize("NFKC").replace(FENCED_CODE, " ");
-  const named = [...raw.matchAll(new RegExp(REF_RE.source, REF_RE.flags))].filter(m => m[1] !== undefined);
-  const ordered = [...named, ...raw.matchAll(CORTEX_ID)].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+  const { prose, tickets, prs } = memoryKeys(text);
+  const named = [...prose.matchAll(new RegExp(REF_RE.source, REF_RE.flags))].filter(m => m[1] !== undefined);
+  const ordered = [...named, ...prose.matchAll(CORTEX_ID)].sort((a, b) => a.index - b.index);
   const ids = new Set(ordered.map(m => Number(m[1] ?? m[2])).filter(id => id > 0));
-  const threads = new Set([...raw.matchAll(THREAD_ID)].map(m => m[0]));
-  const tickets = new Set<string>();
-  for (const m of raw.matchAll(TICKET)) if (!NOT_TICKETS.has(m[1] ?? "")) tickets.add(m[0]);
-  const prs = new Map<string, string>();
-  const keys = [...raw.matchAll(FORGE_KEY), ...raw.matchAll(REPO_KEY), ...raw.matchAll(PR_URL)];
-  for (const m of keys.sort((a, b) => (a.index ?? 0) - (b.index ?? 0))) {
-    const key = `${m[1]}#${Number(m[2])}`;
-    if (!prs.has(key.toLowerCase())) prs.set(key.toLowerCase(), key);
-  }
+  const threads = new Set([...prose.matchAll(THREAD_ID)].map(m => m[0]));
   const capped = <T>(found: Iterable<T>): T[] => [...found].slice(0, REFS_PER_KIND);
   return { ids: capped(ids), threads: capped(threads), tickets: capped(tickets), prs: capped(prs.values()) };
 }

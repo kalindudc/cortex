@@ -466,6 +466,37 @@ describe("server: memory", () => {
     expect((await fetchJson(req("GET", "/api/memory/search?q=gizmo&self=a%0Ab"))).status).toBe(400);
   });
 
+  test("GET /api/memory/search prepares the index once per mixed request and not for an empty lookup", async () => {
+    const named = store.addTask({ title: "tracking note" });
+    const lexical = store.addTask({ title: "widget dial" });
+    const index = store as unknown as { ensureMemoryIndex(): void; reconcileMemoryIndex(): void };
+    const ensure = spyOn(index, "ensureMemoryIndex");
+    const reconcile = spyOn(index, "reconcileMemoryIndex");
+    try {
+      const hitIds = async (q: string, extra = "") => {
+        const { status, json } = await fetchJson(req("GET", `/api/memory/search?q=${encodeURIComponent(q)}${extra}`));
+        expect(status).toBe(200);
+        return (json as { hits: { id: number }[] }).hits.map(hit => hit.id);
+      };
+      expect(await hitIds("widget dial", "&linkedOnly=1")).toEqual([]);
+      expect(ensure).not.toHaveBeenCalled();
+      expect(reconcile).not.toHaveBeenCalled();
+
+      const q = `widget dial @${named.id}`;
+      expect(await hitIds(q)).toEqual([named.id, lexical.id]);
+      expect(ensure).toHaveBeenCalledTimes(1);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+
+      store.editTask(lexical.id, { title: "another note" });
+      expect(await hitIds(q)).toEqual([named.id]);
+      expect(ensure).toHaveBeenCalledTimes(2);
+      expect(reconcile).toHaveBeenCalledTimes(2);
+    } finally {
+      ensure.mockRestore();
+      reconcile.mockRestore();
+    }
+  });
+
   test("GET /api/memory/search: a linked stream is never a keyword hit too; `self` streams come back only when named", async () => {
     const both = store.addTask({ title: "widget dial handler", lane: "cortex" });
     const mine = store.addTask({ title: "widget dial notes", lane: "cortex" });
