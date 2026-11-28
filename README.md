@@ -6,18 +6,14 @@
 
 <p align="center">A local task tracker for one engineer supervising several AI coding agents at once.</p>
 
-Your agents post progress, status changes and plans to cortex from the command line. You watch it all live in the
-desktop app, and cortex interrupts you only when an agent is blocked. Tasks double as memory, so the next agent
-session picks up where the last one stopped.
+Give an agent a task and have it post progress from the command line. Watch updates in the desktop app without
+following every conversation. Cortex notifies you only when a task moves into blocked. A task can also hold the
+decisions and next steps another session needs to pick up the work.
 
 ![The desktop app: the task list by lane, an agent's plan with its diagram, and the agents that worked on it](docs/images/tasks.png)
 
-- **One binary.** The CLI and a small background daemon; plain `cortex` opens the desktop app.
-- **Local and private.** One SQLite file under `~/.config/cortex`, a private Unix socket, no network listener, no
-  accounts.
-- **Live.** A change from any agent shows up in every app window at once.
-- **Made for agents.** Stable `--json` output, updates credited to each agent session, and skills, a pi extension and a
-  bb plugin that teach agents the conventions.
+The command line and background daemon ship in one binary. The desktop app is its own program, which you can
+open with plain `cortex`. Agents can use the CLI on its own, or use the integrations for bb and standalone pi.
 
 ## Install
 
@@ -67,13 +63,23 @@ A task moves through draft, open, review, blocked and done. Only a move into blo
 <p align="center"><sub>Left: everything the agents posted on a task, and the Inbox of status changes. Right: a task's
 Markdown beside its preview.</sub></p>
 
+## How it fits together
+
+The CLI uses the running daemon over a private Unix socket. Without a daemon, it runs the same request handlers
+itself. The desktop app uses the daemon for live updates. Either way, your tasks stay in a local SQLite database.
+Cortex opens no network port and needs no account.
+
+![Cortex architecture: the agent integrations use the CLI, the desktop renderer goes through its main process, and either the daemon or an offline command owns the database.](docs/images/architecture.svg)
+
+[Trace each path in the architecture guide](docs/architecture.md#the-big-picture), including how the desktop
+receives updates and what happens if two agents edit the same task.
+
 ## Learn more
 
-- [The desktop app](docs/desktop.md): reading, editing and triaging tasks, and how the app is built.
-- [Agent memory](docs/memory.md): how agents keep and find their working state, with or without pi.
-- [Cortex in bb](docs/bb.md): each thread's task beside the conversation, and memory tools for every provider.
-- [How cortex works](docs/architecture.md): the daemon, where your data lives, and what happens when agents collide.
-- `cortex --help`, `cortex schema` and `cortex doctor`: every command, the data model for agents, and a health check.
+- [Use the desktop app](docs/desktop.md) to read, edit and triage tasks.
+- [Help agents pick up where you left off](docs/memory.md) with task memory.
+- [Use Cortex in bb](docs/bb.md) to see tasks beside your conversations and share a brief across threads.
+- Run `cortex --help` for commands, `cortex schema` for the agent interface, or `cortex doctor` for a health check.
 
 ## Development
 

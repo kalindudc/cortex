@@ -1,47 +1,40 @@
 ---
 budget: 250
-sources: [src/cli.ts, src/daemon.ts, src/commands/serve.ts, src/server.ts, src/api.ts, src/client.ts, src/contracts.ts,
-  src/subscription.ts, src/events.ts, src/ownership.ts, src/paths.ts, src/store.ts, src/backup.ts, src/workstreams.ts]
+sources: [src/cli.ts, src/daemon.ts, src/commands/serve.ts, src/commands/watch.ts, src/server.ts, src/api.ts,
+  src/client.ts, src/contracts.ts, src/subscription.ts, src/events.ts, src/ownership.ts, src/paths.ts, src/store.ts,
+  src/backup.ts, src/workstreams.ts, src/desktop/bridge.ts, src/desktop/daemon.ts, integrations/desktop/main.ts,
+  integrations/bb/cli.ts, integrations/bb/watch.ts, src/extensions/pi.ts]
 ---
 
 # How cortex works
 
-How the command line, the desktop app and the background daemon fit together, where your data lives, and what
-happens when several agents write at once. The first sections are for anyone using cortex; "Under the hood" and
-"Rules to keep" are for engineers changing it. See also [desktop app](desktop.md) and [memory](memory.md).
+You and your agents can open the same tasks from the command line or the desktop app. The data lives on your machine.
+A daemon, or background process, lets every open window see a change as it happens. If you're changing Cortex,
+start with [Under the hood](#under-the-hood) and [Rules to keep](#rules-to-keep).
 
 ## The big picture
 
-Cortex is one program, `cortex`, for one person on one machine (no network port, no login; the desktop app in `integrations/desktop` reaches the daemon only through its Unix socket). It has
-three roles:
+![Cortex architecture: bb and standalone pi call the CLI. The CLI uses the daemon or runs in-process. The desktop renderer goes through desktop main, which uses the private socket. Both command paths use Store.](images/architecture.svg)
 
-- The CLI (command line): `cortex add`, `cortex ls`, `cortex update` and the rest, used by you and your agents.
-- The desktop app (an Electron window): plain `cortex` in an interactive terminal opens it. It reaches the daemon only
-  over the Unix socket, from its main process.
-- The daemon (a background process): `cortex serve`, or started for you by the desktop app. Each database has at most
-  one daemon, and it listens only on a private Unix socket (a file-like endpoint only your user can open).
-
-```
-  you and your agents: cortex add / ls / update      you: the desktop app (one or more windows)
-            | one request per command                   | requests  ^ live updates
-            v                                           v           |
-  +---------------------- daemon: one per database, private Unix socket ----------------------+
-                                             |
-                               ~/.config/cortex/cortex.db (SQLite)
-```
+- **CLI with a daemon.** The CLI sends a request over a private Unix socket, a file-like endpoint for your user.
+  The daemon uses its Store to read or write SQLite. There is no network listener or account.
+- **CLI without a daemon.** The command takes a lease, an exclusive lock among Cortex processes, and runs the same
+  request handlers and Store in its own process. It closes the Store and releases the lease when it finishes.
+  Another offline command waits for the lease rather than opening the database at the same time.
+- **Desktop.** The renderer draws each window. It sends requests to the main process over checked inter-process
+  communication (IPC). Only main uses the socket. Live events travel back from the daemon through main to the window.
+- **Agents.** The [bb plugin](bb.md) and the [standalone pi extension](memory.md#what-you-see-in-pi) run CLI commands,
+  not database queries. When bb bridges its Cortex tools into its pi runtime, the standalone extension steps aside.
 
 ## What happens when you run a command?
 
-When you run `cortex add "fix the login bug"`, the command first looks for the daemon that serves your database.
+When you run `cortex add "fix the login bug"`, it looks for the daemon serving your database. If it finds one, it
+sends one create request and prints the result. The daemon publishes the change after the write commits. If there
+is no daemon, `cortex add` uses the in-process path instead. It does not start a daemon.
 
-- If one is running, the command sends it one request over the socket and prints the answer. The daemon writes the
-  database and tells every open app window about the change.
-- If none is running, the command does the work itself: it opens the database, runs the same code the daemon would,
-  and closes it again. It does not start a daemon. Two such commands at the same moment take turns.
-
-Either way you get the same result and errors: both paths run the same request handlers. Only `cortex serve` and
-the desktop app start a daemon; quitting the app leaves it running for your agents. `cortex stop` stops only
-this database's daemon, and open app windows reconnect on their own when it restarts.
+Desktop main runs `cortex serve` to attach to or start the daemon. Quitting the app leaves it running.
+`cortex watch` starts it when needed to follow changes, including for the bb plugin. `cortex stop` stops only
+this database's daemon. Open windows reconnect when it restarts.
 
 ## Where does your data live?
 
@@ -63,12 +56,9 @@ old table only when every check passes. A rebuild needs the database alone, so w
 
 ## Why a daemon?
 
-So that every open app window shows a change the moment it happens: when an agent posts an update, your screen shows
-it now. The daemon sees every write, so it pushes each change to every app window over a live event stream.
-
-Why not let every process open SQLite and poll it for changes? It would be simpler, but an app window would learn about
-a change only on its next poll, and instant feedback is the point. It is also why every command goes through a
-running daemon instead of writing the file beside it: a write the daemon did not make never reaches the app windows.
+A live stream lets windows see a write as it happens rather than on the next poll. That is why a normal command
+uses a running daemon instead of opening the database beside it: a write that bypasses the daemon cannot reach
+its event stream.
 
 ## What happens when two writers collide?
 
@@ -215,8 +205,13 @@ the next command or daemon takes over and cleans up after it. For you, this mean
   guards, receipts, memory index). Shared: `src/contracts.ts` (type-only wire types), `src/ownership.ts`,
   `src/paths.ts`.
 - Elsewhere: `src/backup.ts`; `src/memory.ts` and `src/extensions/` in [memory](memory.md); `src/desktop/`, `src/ui/`
-  and `src/lib/` in [desktop app](desktop.md); `src/skills.ts` and `src/extensions.ts` embed what `cortex agents
-  install` writes.
+  and `src/lib/` in [desktop app](desktop.md); `src/skills.ts` and `src/extensions.ts` embed assets for `cortex agents install`.
+- Agent adapters: `integrations/bb/cli.ts#createCortexRunner` runs and validates CLI calls, and
+  `integrations/bb/watch.ts#registerCortexWatch` follows changes through CLI output. `src/extensions/pi.ts#shouldStepAside`
+  checks whether bb already provides the tools. See [bb](bb.md#under-the-hood) and [memory](memory.md#the-pi-extension).
+
+The [SVG](images/architecture.svg) is both the diagram and its editable source. When a connection changes, check
+both the figure and [the big picture](#the-big-picture) against these boundaries. Preview the image at README width.
 
 ## Rules to keep
 

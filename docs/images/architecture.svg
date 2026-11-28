@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="630" viewBox="0 0 760 630"
+     role="img" aria-labelledby="title desc">
+  <title id="title">How Cortex fits together</title>
+  <desc id="desc">The bb plugin and standalone pi extension run the Cortex CLI. The CLI sends requests over
+    a private Unix socket when the daemon runs. Otherwise it runs the same handlers in-process. The desktop
+    renderer sends checked IPC requests to desktop main, which uses the socket and relays live events back.
+    Either the daemon or an offline command holds the database lease. Both use Store to access SQLite.</desc>
+  <defs>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="0.8" fill="#c3baab" opacity=".56"/>
+    </pattern>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0 10 5 0 10z" fill="#685c4b"/>
+    </marker>
+    <marker id="event-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0 10 5 0 10z" fill="#9a4a1f"/>
+    </marker>
+  </defs>
+  <style>
+    text { fill: #2a251e; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    .heading { font-size: 28px; font-weight: 700; }
+    .title { font-size: 19px; font-weight: 650; }
+    .small { font-size: 16px; fill: #4f483c; }
+    .label { font-size: 15px; font-weight: 650; }
+    .tab { font: 700 14px ui-monospace, Menlo, Consolas, monospace; letter-spacing: .5px; }
+    .card { fill: #fbf8f1; stroke: #c3baab; stroke-width: 1.2; }
+    .route, .event { fill: none; stroke: #685c4b; stroke-width: 2; marker-end: url(#arrow); }
+    .offline { stroke-dasharray: 6 4; }
+    .event { stroke: #9a4a1f; marker-end: url(#event-arrow); }
+    .accent { fill: #9a4a1f; }
+  </style>
+
+  <!-- Paper and heading -->
+  <rect width="760" height="630" rx="12" fill="#ebe4d6"/>
+  <path d="M16 10 744 11 750 17 749 613 743 620 17 619 10 614 11 17z" fill="#f7f2e8" stroke="#c3baab"/>
+  <path d="M16 10 744 11 750 17 749 613 743 620 17 619 10 614 11 17z" fill="url(#dots)"/>
+  <rect x="36" y="30" width="5" height="40" rx="2" fill="#ea8a5b"/>
+  <text class="heading" x="53" y="60">How Cortex fits together</text>
+  <text class="tab accent" x="724" y="57" text-anchor="end">ONE MACHINE</text>
+
+  <!-- Agent integrations and CLI -->
+  <rect class="card" x="36" y="94" width="162" height="68" rx="5"/>
+  <text class="title" x="117" y="123" text-anchor="middle">bb plugin</text>
+  <text class="small" x="117" y="145" text-anchor="middle">In bb</text>
+
+  <rect class="card" x="210" y="94" width="168" height="68" rx="5"/>
+  <text class="title" x="294" y="123" text-anchor="middle">pi extension</text>
+  <text class="small" x="294" y="145" text-anchor="middle">Standalone pi</text>
+
+  <path d="M117 162v17h177v-17" fill="none" stroke="#685c4b" stroke-width="2"/>
+  <path class="route" d="M205 179v33"/>
+  <text class="label" x="219" y="202">Run the CLI</text>
+  <rect class="card" x="36" y="212" width="342" height="70" rx="5"/>
+  <text class="title" x="54" y="241">Cortex CLI</text>
+  <text class="small" x="54" y="265">Commands from you or your agents</text>
+
+  <!-- Desktop process boundary -->
+  <rect class="card" x="416" y="94" width="308" height="68" rx="5"/>
+  <text class="title" x="434" y="123">Desktop renderer</text>
+  <text class="small" x="434" y="145">Task windows</text>
+
+  <path class="route" d="M458 162v50"/>
+  <text class="label" x="471" y="192">Checked IPC</text>
+  <path class="event" d="M681 212v-50"/>
+  <text class="label accent" x="667" y="192" text-anchor="end">Events</text>
+  <rect class="card" x="416" y="212" width="308" height="70" rx="5"/>
+  <text class="title" x="434" y="241">Desktop main</text>
+  <text class="small" x="434" y="265">Attaches to or starts the daemon</text>
+
+  <!-- The CLI chooses one request path; the desktop always uses the socket. -->
+  <path class="route offline" d="M88 282v87"/>
+  <text class="label" x="101" y="329">No daemon</text>
+  <path class="route" d="M316 282v44h142v43"/>
+  <text class="label" x="331" y="315">CLI request</text>
+  <path class="route" d="M548 282v87"/>
+  <text class="label" x="560" y="329">Requests</text>
+  <path class="event" d="M681 369v-87"/>
+  <text class="label accent" x="695" y="329">SSE</text>
+
+  <!-- Alternative database owners -->
+  <rect class="card" x="36" y="369" width="328" height="130" rx="5"/>
+  <path d="M41 370h318q4 0 4 4v23H37v-23q0-4 4-4z" fill="#ebe4d6"/>
+  <text class="tab" x="54" y="389">IN THE CLI PROCESS</text>
+  <text class="title" x="54" y="426">Offline command</text>
+  <text class="small" x="54" y="452">Same request handlers</text>
+  <text class="small" x="54" y="476">Store · lease for this operation</text>
+
+  <rect class="card" x="396" y="369" width="328" height="130" rx="5"/>
+  <path d="M401 370h318q4 0 4 4v23H397v-23q0-4 4-4z" fill="#f7e1d4"/>
+  <text class="tab accent" x="414" y="389">PRIVATE UNIX SOCKET</text>
+  <text class="title" x="414" y="426">Running daemon</text>
+  <text class="small" x="414" y="452">Request handlers and live events</text>
+  <text class="small" x="414" y="476">Store · lease while serving</text>
+
+  <!-- Shared local data -->
+  <path class="route offline" d="M200 499v25h131v24"/>
+  <path class="route" d="M560 499v25H429v24"/>
+  <rect class="card" x="194" y="548" width="372" height="52" rx="5"/>
+  <text class="title" x="380" y="571" text-anchor="middle">Local SQLite database</text>
+  <text class="small" x="380" y="591" text-anchor="middle">One Cortex owner at a time</text>
+</svg>
