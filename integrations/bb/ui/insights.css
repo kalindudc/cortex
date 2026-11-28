@@ -5,11 +5,6 @@
   transition: width 420ms cubic-bezier(.2, .7, .2, 1);
 }
 
-[data-cortex] .cortex-insights-col {
-  box-sizing: border-box;
-  transition: height 420ms cubic-bezier(.2, .7, .2, 1);
-}
-
 /* Unknown parts (no record, eligibility unknown) are hatched in the text colour, never in a status colour. */
 [data-cortex] .cortex-insights-hatch {
   background: repeating-linear-gradient(135deg, color-mix(in oklab, var(--foreground) 55%, transparent) 0 2px, transparent 2px 5px);

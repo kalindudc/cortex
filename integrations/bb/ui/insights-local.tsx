@@ -5,12 +5,11 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
-import { DAY_MS, telemetryPeriodDaysSchema, telemetrySummarySchema } from "../memory-telemetry-report";
+import { DAY_MS, telemetryPeriodDaysSchema, telemetrySummarySchema, type TelemetryPeriodDays } from "../memory-telemetry-report";
 import { plural } from "./copy";
 import { failureOf, type RpcFailure } from "./data";
 import { activeServerIdentity } from "./draft-intent";
-import { type Period, percent } from "./insights-model";
-import { LimitList, SectionTitle, Stage, ThreadSquares, UsedStage } from "./insights-parts";
+import { LimitList, percent, SectionTitle, Stage, ThreadSquares, UsedStage } from "./insights-parts";
 import { shortTime } from "./model";
 import { EmptyNote, FailureNotice, Hint, Segmented } from "./parts";
 import { oneOf, usePlaceState } from "./place";
@@ -21,7 +20,7 @@ export const telemetryRpcContract = {
 } as const;
 type Summary = z.infer<typeof telemetrySummarySchema>;
 type Distribution = Summary["cadence"]["attempts"]["wallMs"];
-type Target = { host: object; server: string; period: Period };
+type Target = { host: object; server: string; period: TelemetryPeriodDays };
 export type SummaryRead = { summary: Summary | null; error: RpcFailure | null; loading: boolean; canRead: boolean; refresh: () => void };
 
 const MISMATCH: RpcFailure = { code: "invalid_output", message: "The answer did not match the chosen period, so nothing from it is shown." };
@@ -38,7 +37,7 @@ const plainFailure = (cause: unknown): RpcFailure => {
  * were asked for, so a late answer for another period or server is dropped and nothing is cached or stored. Nothing is
  * read until the active server can be named, because one client can switch servers.
  */
-export function useTelemetrySummary(period: Period, active: boolean): SummaryRead {
+export function useTelemetrySummary(period: TelemetryPeriodDays): SummaryRead {
   const rpc = useRpc<typeof telemetryRpcContract>();
   const host = useSdk();
   const servers = experimental_useServers();
@@ -77,8 +76,8 @@ export function useTelemetrySummary(period: Period, active: boolean): SummaryRea
   }, [rpc, host, server, period]);
   const current = useCallback((value: Target | null) => value !== null && value.host === host && value.server === server && value.period === period, [host, server, period]);
   useEffect(() => {
-    if (active && server !== null && !current(asked.current)) load();
-  }, [active, server, current, load]);
+    if (server !== null && !current(asked.current)) load();
+  }, [server, current, load]);
   if (server === null) return { summary: null, error: waiting ? null : { code: "unavailable", message: serverError ?? "The active server is unknown." }, loading: waiting, canRead: false, refresh: load };
   return {
     summary: current(answer) ? answer!.summary : null,
@@ -103,7 +102,7 @@ export function duration(ms: number): string {
 }
 const requestsWord = (n: number) => plural(n, "request");
 
-export function LocalInsights({ period, read }: { period: Period; read: SummaryRead }) {
+export function LocalInsights({ period, read }: { period: TelemetryPeriodDays; read: SummaryRead }) {
   const limitsId = useId();
   const { summary, error } = read;
   if (!summary) {

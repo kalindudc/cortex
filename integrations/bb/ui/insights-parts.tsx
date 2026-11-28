@@ -1,7 +1,9 @@
 import type { ReactNode } from "react";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
-import { percent } from "./insights-model";
+export function percent(part: number, whole: number): number | null {
+  return whole > 0 ? Math.round((100 * part) / whole) : null;
+}
 
 export function SectionTitle({ id, children, trailing }: { id: string; children: ReactNode; trailing?: ReactNode }) {
   return (
@@ -13,7 +15,7 @@ export function SectionTitle({ id, children, trailing }: { id: string; children:
   );
 }
 
-export function Bar({ value, unknown = 0, scale }: { value: number; unknown?: number; scale: number }) {
+function Bar({ value, unknown = 0, scale }: { value: number; unknown?: number; scale: number }) {
   return (
     <span aria-hidden className="flex h-4 min-w-0 bg-surface-recessed">
       <span className="cortex-insights-bar h-full bg-primary" style={{ width: `${(100 * value) / scale}%` }} />

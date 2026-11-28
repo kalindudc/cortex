@@ -6,7 +6,7 @@ import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { registerMemoryTelemetry, TELEMETRY_MIGRATIONS } from "./memory-telemetry";
 import { DAY_MS, summarizeTelemetry, type TelemetryEvent, telemetrySummarySchema } from "./memory-telemetry-report";
 import { telemetryRpcContract } from "./ui/insights-local";
-import { CortexPage, CortexSidebar } from "./ui/page";
+import { CortexPage, CortexSidebar, useCortexPageTitle } from "./ui/page";
 
 vi.mock("sonner", () => ({ toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }) }));
 let app: Awaited<ReturnType<typeof loadPluginApp>>;
@@ -82,7 +82,7 @@ function deferred<T>() {
 }
 
 describe("local data requests", () => {
-  test("one summary read for the chosen period on entry, change and refresh, and none for the sample or a repeated choice", async () => {
+  test("reads the chosen period on entry, change and refresh, but not on a repeated choice", async () => {
     const slot = renderInsights();
     await slot.findByRole("region", { name: "Local data status" });
     expect(summaryCalls(slot).map(call => call.input)).toEqual([{ days: 7 }]);
@@ -90,26 +90,11 @@ describe("local data requests", () => {
     await waitFor(() => expect(slot.getByRole("region", { name: "Local data status" }).textContent).toContain("Last 30 days"));
     fireEvent.click(period(slot, 30));
     expect(summaryCalls(slot).map(call => call.input)).toEqual([{ days: 7 }, { days: 30 }]);
-    fireEvent.click(within(slot.getByRole("radiogroup", { name: "Data" })).getByRole("radio", { name: "Sample preview" }));
-    expect(await slot.findByText("Sample data")).toBeTruthy();
     fireEvent.click(period(slot, 90));
-    fireEvent.click(within(slot.getByRole("radiogroup", { name: "Data" })).getByRole("radio", { name: "Local data" }));
     await waitFor(() => expect(slot.getByRole("region", { name: "Local data status" }).textContent).toContain("Last 90 days"));
     fireEvent.click(slot.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(summaryCalls(slot)).toHaveLength(4));
     expect(summaryCalls(slot).map(call => call.input)).toEqual([{ days: 7 }, { days: 30 }, { days: 90 }, { days: 90 }]);
-  });
-
-  test("returning from the sample to the same period shows the answer already read, without reading again", async () => {
-    const slot = renderInsights();
-    await slot.findByRole("region", { name: "Local data status" });
-    const data = slot.getByRole("radiogroup", { name: "Data" });
-    fireEvent.click(within(data).getByRole("radio", { name: "Sample preview" }));
-    expect(await slot.findByText("Sample data")).toBeTruthy();
-    fireEvent.click(within(data).getByRole("radio", { name: "Local data" }));
-    expect(slot.getByRole("region", { name: "Local data status" }).textContent).toContain("Last 7 days");
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
-    expect(summaryCalls(slot)).toHaveLength(1);
   });
 
   test("switching the active server on one client never shows the other server's answer", async () => {
@@ -150,11 +135,12 @@ describe("local data requests", () => {
     expect(summaryCalls(slot)).toEqual([]);
   });
 
-  test("entering on the sample preview reads nothing until local data is chosen", async () => {
+  test("ignores the retired source preference and loads local data", async () => {
     sessionStorage.setItem("test-plugin.cortex.place:insights:source", JSON.stringify("sample"));
     const slot = renderInsights();
-    expect(await slot.findByText("Sample data")).toBeTruthy();
-    expect(summaryCalls(slot)).toEqual([]);
+    expect(slot.queryByRole("radiogroup", { name: "Data" })).toBeNull();
+    expect(await slot.findByRole("region", { name: "Local data status" })).toBeTruthy();
+    expect(summaryCalls(slot).map(call => call.input)).toEqual([{ days: 7 }]);
   });
 
   test("other Cortex pages and the sidebar never read the summary", async () => {
@@ -167,6 +153,28 @@ describe("local data requests", () => {
     const sidebar = renderSlot({ component: CortexSidebar }, { subPath: "insights" }, options());
     expect((await sidebar.findByRole("button", { name: "Insights" })).getAttribute("aria-current")).toBe("page");
     expect(summaryCalls(sidebar)).toEqual([]);
+  });
+
+  test("the Insights sidebar row navigates without reading telemetry", async () => {
+    const slot = renderSlot({ component: CortexSidebar }, { subPath: "insights" }, options());
+    const row = await slot.findByRole("button", { name: "Insights" });
+    expect(row.getAttribute("aria-current")).toBe("page");
+    expect(slot.getByRole("button", { name: "Overview" }).getAttribute("aria-current")).toBeNull();
+    fireEvent.click(row);
+    expect(slot.inspection.navigateCalls.at(-1)).toMatchObject({ method: "toPluginPanel", path: "cortex", options: { subPath: "insights" } });
+    expect(summaryCalls(slot)).toEqual([]);
+  });
+
+  test("the title is Insights and the root restores Insights", async () => {
+    function PageTitle({ subPath }: { subPath: string }) { return <span>{useCortexPageTitle({ subPath })?.title}</span>; }
+    const title = renderSlot({ component: PageTitle }, { subPath: "insights" }, options());
+    expect(await title.findByText("Insights")).toBeTruthy();
+    title.unmount();
+    const previous = renderSlot(app.navPanels[0]!, { subPath: "insights" }, options());
+    await previous.findByRole("region", { name: "Local data status" });
+    previous.unmount();
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, options());
+    await waitFor(() => expect(slot.inspection.navigateCalls.at(-1)).toMatchObject({ options: { subPath: "insights", replace: true } }));
   });
 
   test("realtime signals and a reconnect do not reread the summary", async () => {
@@ -219,13 +227,12 @@ describe("local data requests", () => {
 });
 
 describe("local data states", () => {
-  test("a failure says local data is unavailable, never shows the sample, and Retry reads again", async () => {
+  test("a failure says local data is unavailable and Retry reads again", async () => {
     let fail = true;
     const slot = renderInsights(options(input => { if (fail) throw new Error("Could not read local memory telemetry."); return summary(input.days); }));
     const alert = await slot.findByRole("alert");
     expect(alert.textContent).toContain("Could not read local memory telemetry.");
-    expect(slot.queryByText("Sample data")).toBeNull();
-    expect(slot.queryByText(/Invented/)).toBeNull();
+    expect(slot.queryByRole("region", { name: "From request to offer" })).toBeNull();
     fail = false;
     fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
     expect(await slot.findByRole("region", { name: "From request to offer" })).toBeTruthy();

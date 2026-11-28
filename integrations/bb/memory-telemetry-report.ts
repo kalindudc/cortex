@@ -3,6 +3,7 @@ import { z } from "zod";
 export const DAY_MS = 86_400_000;
 export const DEFAULT_TELEMETRY_PERIOD_DAYS = 7;
 export const telemetryPeriodDaysSchema = z.literal([7, 30, 90]);
+export type TelemetryPeriodDays = z.infer<typeof telemetryPeriodDaysSchema>;
 export const TELEMETRY_RETENTION = { min: 1, max: 365, default: 90 } as const;
 export const telemetryRetentionDaysSchema = z.number().int().min(TELEMETRY_RETENTION.min).max(TELEMETRY_RETENTION.max);
 export const TASKS_PER_EVENT = 5;
