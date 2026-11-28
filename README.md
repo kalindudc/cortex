@@ -4,11 +4,18 @@
 
 <h1 align="center">cortex</h1>
 
-<p align="center">A local task tracker for one engineer supervising several AI coding agents at once.</p>
+<p align="center">Local, durable memory for your coding agents.</p>
 
-Give an agent a task and have it post progress from the command line. Watch updates in the desktop app without
-following every conversation. Cortex notifies you only when a task moves into blocked. A task can also hold the
-decisions and next steps another session needs to pick up the work.
+Say an agent verifies that a failed write leaves the cache intact. It records the result on a Cortex task, with
+an update credited to its session. Next week you ask a new agent to continue the cache work. If the request
+qualifies, bb or standalone pi can offer a matching task. The agent can also recall it by ID, check which sources
+may have changed, and read the decision before touching the code.
+
+![From save to reuse: the task holds the note and its update history, eligible tasks can turn up in a lookup, and recall by ID loads the note with a freshness check.](docs/images/memory-flow.svg)
+
+You curate the memory in the same place you track the work. Keep the task body current, leave the history in
+attributed updates, and decide which tasks Cortex can suggest. Read and edit tasks in the desktop app, where
+only a move into blocked raises a notification. [Follow the memory path](docs/architecture.md#how-a-note-reaches-the-next-session).
 
 ![The desktop app: the task list by lane, an agent's plan with its diagram, and the agents that worked on it](docs/images/tasks.png)
 
@@ -49,12 +56,16 @@ in a browser opens only after Open Anyway in System Settings, under Privacy & Se
 ## Quick start
 
 ```bash
-cortex add "ship the login page" -p 0                             # a task; priority 0 is the highest
-cortex update 1 -m "tests pass" -s review --as my-agent-1a2b3c4d  # what an agent posts
-cortex                                                            # watch it in the desktop app
+cortex add "Cache invalidation" -b "Decision: invalidate the cache only after a successful write."
+# Replace 1 with the task ID printed above.
+cortex update 1 -m "Verified that failed writes leave the cache intact" --as agent-1a2b3c4d
+cortex memory search "cache invalidation"
+cortex memory show 1
 ```
 
-A task moves through draft, open, review, blocked and done. Only a move into blocked raises a notification.
+With recall enabled in bb or standalone pi, ask a later session to continue the cache invalidation work, or ask
+it to load the task with `cortex_recall` and its `@id`. An ID load works even if you kept the note out of suggestions.
+Run `cortex` to see the task and its history in the desktop app.
 
 <p align="center">
   <img src="docs/images/activity.png" alt="A task's Activity: every update its agents posted, beside the Inbox of status changes" width="49%">

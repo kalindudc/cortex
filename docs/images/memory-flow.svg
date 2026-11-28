@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="248" viewBox="0 0 760 248"
+     role="img" aria-labelledby="title desc">
+  <title id="title">A note outlives its session</title>
+  <desc id="desc">Save a decision and attributed updates on a local task. A lookup can suggest eligible tasks.
+    Load one by ID to read the note and check its cited sources against your checkout.</desc>
+  <defs>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r=".8" fill="#c3baab" opacity=".56"/>
+    </pattern>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0 10 5 0 10z" fill="#685c4b"/>
+    </marker>
+  </defs>
+  <style>
+    text { fill: #2a251e; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    .heading { font-size: 28px; font-weight: 700; }
+    .title { font-size: 22px; font-weight: 650; }
+    .detail { font-size: 20px; fill: #4f483c; }
+    .tab { font: 700 17px ui-monospace, Menlo, Consolas, monospace; letter-spacing: .5px; fill: #9a4a1f; }
+    .card { fill: #fbf8f1; stroke: #c3baab; stroke-width: 1.2; }
+    .route { fill: none; stroke: #685c4b; stroke-width: 2; marker-end: url(#arrow); }
+  </style>
+
+  <rect width="760" height="248" rx="12" fill="#ebe4d6"/>
+  <path d="M16 10 744 11 750 17 749 231 743 238 17 237 10 232 11 17z" fill="#f7f2e8" stroke="#c3baab"/>
+  <path d="M16 10 744 11 750 17 749 231 743 238 17 237 10 232 11 17z" fill="url(#dots)"/>
+  <rect x="34" y="26" width="5" height="39" rx="2" fill="#ea8a5b"/>
+  <text class="heading" x="51" y="53">A note outlives its session</text>
+
+  <path class="route" d="M244 150h30"/>
+  <path class="route" d="M485 150h30"/>
+
+  <rect class="card" x="34" y="82" width="210" height="138" rx="5"/>
+  <text class="tab" x="50" y="112">01 SAVE</text>
+  <text class="title" x="50" y="146">Local task</text>
+  <text class="detail" x="50" y="177">Current decision</text>
+  <text class="detail" x="50" y="202">Attributed updates</text>
+
+  <rect class="card" x="275" y="82" width="210" height="138" rx="5"/>
+  <text class="tab" x="291" y="112">02 FIND</text>
+  <text class="title" x="291" y="146">Lookup</text>
+  <text class="detail" x="291" y="177">Eligible matches</text>
+  <text class="detail" x="291" y="202">Exclusions apply</text>
+
+  <rect class="card" x="516" y="82" width="210" height="138" rx="5"/>
+  <text class="tab" x="532" y="112">03 LOAD</text>
+  <text class="title" x="532" y="146">Recall by ID</text>
+  <text class="detail" x="532" y="177">Note and history</text>
+  <text class="detail" x="532" y="202">Freshness check</text>
+</svg>

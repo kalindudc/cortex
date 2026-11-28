@@ -20,6 +20,7 @@ import { useBindings, useCortexRpc, useReviewQueue, useSectionDetail, useWorkstr
 import { PlaceScope, readPlace, usePageScroll, writePlace } from "./place";
 import { Library } from "./library";
 import { OverviewPage } from "./overview";
+import { InsightsPage } from "./insights";
 import { FailureNotice, LoadingRows } from "./parts";
 import { NeedsYou } from "./review";
 import { SectionPage } from "./sections";
@@ -36,6 +37,7 @@ export type Route =
   | { kind: "workstreams" }
   | { kind: "workstream"; id: string; entryId: string | null }
   | { kind: "library" }
+  | { kind: "insights" }
   | { kind: "bindings" }
   | { kind: "thread"; threadId: string };
 
@@ -67,6 +69,7 @@ export function parseRoute(subPath: string): Route {
   if (parts.length === 1 && parts[0] === "overview") return { kind: "overview" };
   if (parts.length === 1 && parts[0] === "review") return { kind: "review" };
   if (parts.length === 1 && parts[0] === "library") return { kind: "library" };
+  if (parts.length === 1 && parts[0] === "insights") return { kind: "insights" };
   if (parts.length === 1 && parts[0] === "bindings") return { kind: "bindings" };
   if (parts.length === 2 && parts[0] === "threads" && parts[1] && THREAD_ID.test(parts[1])) return { kind: "thread", threadId: parts[1] };
   return { kind: "overview" };
@@ -158,6 +161,7 @@ function PageLocation({ route }: { route: Route }) {
       {route.kind === "workstreams" ? <WorkstreamList /> : null}
       {route.kind === "workstream" ? <WorkstreamRoute route={route} /> : null}
       {route.kind === "library" ? <Library /> : null}
+      {route.kind === "insights" ? <InsightsPage /> : null}
       {route.kind === "bindings" ? <Redirect subPath="overview" /> : null}
       {route.kind === "thread" ? <div data-cortex-scroll="main" className="h-full min-w-0 overflow-y-auto p-4"><ThreadContextPage threadId={route.threadId} /></div> : null}
     </div>
@@ -236,6 +240,7 @@ export function CortexSidebar({ subPath }: PluginNavPanelProps) {
     <nav data-cortex aria-label="Cortex" className="flex h-full min-w-0 flex-col gap-px overflow-y-auto p-2">
       <NavRow icon="BellDot" label="Review" current={route.kind === "review"} count={(queue.data?.total ?? 0) + (problems.data?.problems.length ?? 0)} attention onClick={() => go("review")} />
       <NavRow icon="GridView" label="Overview" current={route.kind === "overview" || route.kind === "bindings"} onClick={() => go("overview")} />
+      <NavRow icon="ChartColumn" label="Insights" current={route.kind === "insights"} onClick={() => go("insights")} />
       <Heading label="Sections" trailing={<TooltipProvider><Tooltip><TooltipTrigger asChild><Button size="icon" variant="ghost" aria-label="About sections" className={cn("size-6", "max-[576px]:size-11 [@media(pointer:coarse)]:size-11")}><Icon name="Info" className="size-3.5 text-muted-foreground" aria-hidden /></Button></TooltipTrigger><TooltipContent data-cortex>Sections come from bb. Connect one to share a brief.</TooltipContent></Tooltip></TooltipProvider>} />
       {bindings.error ? <FailureNotice failure={bindings.error} onRetry={bindings.refetch} /> : null}
       {shared.map(section => sectionRow(section))}
@@ -266,6 +271,7 @@ export function useCortexPageTitle({ subPath }: PluginNavPanelProps): Experiment
     case "overview": case "bindings": return { title: "Overview" };
     case "review": return { title: "Review" };
     case "library": return { title: "Library" };
+    case "insights": return { title: "Insights" };
     case "workstreams": return { title: "Workstreams" };
     case "workstream": return { title: workstreams.data?.workstreams.find(ws => ws.id === route.id)?.name ?? "Workstream" };
     case "thread": return { title: threads.find(thread => thread.id === route.threadId)?.displayTitle ?? "Thread context" };

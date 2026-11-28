@@ -117,10 +117,10 @@ FTS5 is SQLite's full-text search engine. Its tables (`_memory_sections`, `_memo
 
 `src/memory.ts#memoryLane` names the repo from git's common dir in one spawn (`src/memory.ts#repoInfo`), else the
 directory. `src/memory.ts#memoryRefs` reads named task ids, bb thread ids, ticket keys and PRs outside fenced code.
-The Store puts named tasks first, then the `related` author and named threads, then ticket and PR
-matches from titles, bodies and update summaries outside fenced code. Exact citations outrank shorthand. A phrase
-like `lane 8` can match unless the stream cites another ticket with that prefix. A bare PR number or link path can
-match when the repo is named and no qualified citation conflicts on basename and number. Digests rank last for keys.
+The Store ranks named tasks first, then the `related` author and named threads, then keys in titles, bodies and
+update summaries. Exact citations beat shorthand and digests rank last. Ticket shorthand needs no conflicting key.
+PR shorthand needs the repo name. If a note cites another owner for the same repo name and number, both shorthand
+and keyword matching skip it unless it cites a requested PR. An explicit task ID still finds it.
 Linked hits use up to `MEMORY_LIMITS.linked` slots from the same budget. `src/memory.ts#memoryTerms` blanks text
 naming no topic (`src/memory.ts#QUERY_NOISE`: fenced code, URLs, PR keys, "review the pull request", emails, UUIDs, bb
 mentions and ids, and paths), then drops short tokens, digits, hex and generated ids (`src/memory.ts#isTermToken`) and

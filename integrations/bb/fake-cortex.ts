@@ -47,7 +47,12 @@ export type FakeFixture = {
   doctorFails?: boolean;
   tasks?: Record<string, FakeTask>;
   streams?: Record<string, Array<{ id: number; title: string; lane: string; status: string; activity: number }>>;
-  context?: { lane: string; primer: string; primerIds?: number[]; hits?: number[]; hitsText?: string };
+  context?: {
+    lane: string; primer: string; primerIds?: number[]; hits?: (number | Record<string, unknown>)[]; hitsText?: string;
+    lookupFails?: boolean;
+  };
+  memorySearchText?: string;
+  memoryShowText?: Record<string, string>;
   /** `cortex watch --json`: lines (or raw byte chunks) to print, then wait for SIGTERM unless `exitCode` is set. */
   watch?: { lines?: string[]; chunks?: number[][]; exitCode?: number };
   workstreams?: Record<string, { workstream: Workstream; entries?: Knowledge[]; approved: Knowledge[] }>;
@@ -145,6 +150,11 @@ if (a === "schema") {
   const t = taskOf(c);
   const s = t.staleness || { verdict: "fresh" };
   if (!json) {
+    const rendered = fixture.memoryShowText?.[c];
+    if (rendered !== undefined) {
+      out(rendered);
+      process.exit(0);
+    }
     // The staleness line in the format of src/memory.ts renderStream.
     const changed = (s.changed || []).length > 0 ? " \u00b7 changed: " + s.changed.join(", ") : "";
     out("TEXT memory show " + c + (flag("section") ? " #" + flag("section") : "") + " cwd=" + process.cwd() + "\n" +
@@ -183,9 +193,10 @@ if (a === "schema") {
       .sort((a, b) => Number(b.lane === flag("boost")) - Number(a.lane === flag("boost")))
       .slice(0, Number(flag("limit") ?? 5));
     out({ terms, hits, recent: false });
-  } else out("TEXT memory search " + c + (flag("boost") ? " boost=" + flag("boost") : "") + "\n");
+  } else out(fixture.memorySearchText ?? ("TEXT memory search " + c + (flag("boost") ? " boost=" + flag("boost") : "") + "\n"));
 } else if (a === "memory" && b === "context") {
-  out({ lane: fixture.context?.lane ?? "lane", checkoutLane: fixture.memoryLane === null ? null : fixture.context?.lane ?? "lane", primer: fixture.context?.primer ?? "", primerIds: fixture.context?.primerIds ?? [], terms: [], recent: false, hits: (fixture.context?.hits ?? []).map(id => ({ id })), hitsText: fixture.context?.hitsText ?? "" });
+  if (fixture.context?.lookupFails && flag("query") !== undefined) fail("synthetic private lookup error");
+  out({ lane: fixture.context?.lane ?? "lane", checkoutLane: fixture.memoryLane === null ? null : fixture.context?.lane ?? "lane", primer: fixture.context?.primer ?? "", primerIds: fixture.context?.primerIds ?? [], terms: [], recent: false, hits: (fixture.context?.hits ?? []).map(hit => typeof hit === "number" ? { id: hit } : hit), hitsText: fixture.context?.hitsText ?? "" });
 } else if (a === "search") {
   const q = (b || "").toLowerCase();
   out(Object.values(fixture.tasks || {}).map(taskJson).filter(t => t.title.toLowerCase().includes(q)));

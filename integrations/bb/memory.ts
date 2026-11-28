@@ -28,7 +28,7 @@ const MAX_THREADS = 500;
 const FOCUS_CAP = 5;
 // The staleness line and search rows printed by src/memory.ts renderStream and streamLine.
 const STALENESS_LINE = /^staleness: (\w+).*$/m;
-const SEARCH_ROW = /^- \[(\d+)\]/gm;
+export const SEARCH_ROW = /^- \[(\d+)\]/gm;
 const BY_ID = /^@?(\d+)(?:#(.+))?$/;
 
 const taskId = z.number().int().positive();

@@ -2,6 +2,8 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { CortexRunner } from "./cli";
 import type { MemoryMode, MemoryTracker } from "./memory";
+import type { createMemoryTelemetry } from "./memory-telemetry";
+import { type LookupFacts, type RequestDecision, TASKS_PER_EVENT, threadAudience } from "./memory-telemetry-report";
 import { pendingIdSchema, PENDING_MENTION_PROVIDER } from "./pending-context-contract";
 import type { CortexRealtimeChannel, CortexState } from "./state";
 import type { Workstreams } from "./workstreams";
@@ -66,6 +68,13 @@ const requestSchema = z.object({
   initiator: z.string(),
   target: z.object({ kind: z.string() }),
 });
+const feedbackTarget = z.object({ target: z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("thread-start") }),
+  z.object({ kind: z.literal("new-turn") }),
+  z.object({ kind: z.literal("auto"), expectedTurnId: z.null() }),
+]) });
+// Re-activation on restore can expose a previous request instead of a new turn.
+const FEEDBACK_REQUEST_MAX_AGE_MS = 60_000;
 const textPartSchema = z.object({
   type: z.literal("text"),
   text: z.string(),
@@ -152,12 +161,24 @@ export function readStart(row: EventRow, pluginId: string): RequestStart | null 
  * words and no plugin header, in a thread that looks up and whose provider takes a steer mid-turn. Null brings none.
  */
 export function hitLimit(s: { mode: MemoryMode; providerId: string; start: RequestStart }): number | null {
-  const { mode, providerId, start } = s;
-  if (mode === "off" || !STEER_PROVIDERS.has(providerId) || start.initiator !== "user") return null;
-  const eligible = (text: string) => !PLUGIN_HEADER.test(text) && contentWords(text) >= 2 && (start.first || RECALL_CUE.test(text));
+  return matchingDecision(s).limit;
+}
+
+function matchingDecision({ mode, providerId, start }: { mode: MemoryMode; providerId: string; start: RequestStart }):
+  { reason: RequestDecision; limit: number | null } {
+  if (mode === "off") return { reason: "off", limit: null };
+  if (!STEER_PROVIDERS.has(providerId)) return { reason: "unsupported_provider", limit: null };
+  if (start.initiator !== "user") return { reason: "not_user", limit: null };
+  const noMatch = (text: string): RequestDecision | null => {
+    if (PLUGIN_HEADER.test(text)) return "automated";
+    if (contentWords(text) < 2) return "too_short";
+    return start.first || RECALL_CUE.test(text) ? null : "no_cue";
+  };
   // Removing a decoration may leave no ask, but it must not make a previously ineligible request eligible.
-  if (!eligible(start.text) || (start.lookupText !== undefined && !eligible(start.lookupText))) return null;
-  return mode === "write" && start.first ? TURN_LIMITS.firstHits : TURN_LIMITS.laterHits;
+  const reason = noMatch(start.text) ?? (start.lookupText === undefined ? null : noMatch(start.lookupText));
+  return reason === null
+    ? { reason: "eligible", limit: mode === "write" && start.first ? TURN_LIMITS.firstHits : TURN_LIMITS.laterHits }
+    : { reason, limit: null };
 }
 
 /** The stream ids a command touched: named ids, plus the new id a `cortex add` printed. */
@@ -280,6 +301,7 @@ export type MemoryTurns = {
 type ThreadTurn = {
   /** The newest request's start, until an idle evaluates it or the checkpoint mark clears. */
   start: RequestStart | null;
+  feedbackObservation?: object;
   /** When a native memory tool last wrote for the thread. */
   wroteAt: number;
   /** The plugin's save turn was sent and has not ended yet. */
@@ -293,7 +315,15 @@ type ThreadTurn = {
   lastFoldAt?: number;
 };
 
-const contextSchema = z.object({ hits: z.array(z.object({ id: z.number().int().positive() })), hitsText: z.string() });
+const contextSchema = z.object({
+  hits: z.array(z.object({
+    id: z.number().int().positive(),
+    // Optional telemetry metadata must never reject a match from an older or newer CLI.
+    synced: z.number().int().nonnegative().optional().catch(undefined),
+    via: z.object({ kind: z.enum(["named", "parent", "thread", "ticket", "pr"]) }).optional().catch(undefined),
+  })),
+  hitsText: z.string(),
+});
 const streamsSchema = z.array(z.object({ id: z.number().int().positive() }));
 
 type TurnThread = { id: string; parentThreadId: string | null; lifecycleOwnerThreadId?: string | null };
@@ -315,6 +345,7 @@ export function registerMemoryTurns(
     state: CortexState;
     tracker: MemoryTracker;
     workstreams?: Workstreams;
+    telemetry?: ReturnType<typeof createMemoryTelemetry>;
     restricted?: (thread: TurnThread) => boolean;
     checkpoints?: boolean;
     publish: (channel: CortexRealtimeChannel, payload: unknown) => void;
@@ -346,7 +377,9 @@ export function registerMemoryTurns(
    * thread started by another gets only the tasks its request links to and the starting thread's own, never keyword
    * hits: its brief already carries the context. A connected section's brief goes first; ordinary hits still follow.
    */
-  async function matchTasks(threadId: string, start: RequestStart, limit: number | null, parent: string | null): Promise<void> {
+  async function matchTasks(
+    threadId: string, start: RequestStart, limit: number | null, parent: string | null, facts?: LookupFacts,
+  ): Promise<void> {
     if (deps.workstreams && (deps.workstreams.store.hasBindings() || deps.workstreams.store.tracked(threadId))) {
       const context = await deps.workstreams.context(threadId);
       if (context.binding || context.bindingChanged) {
@@ -355,7 +388,10 @@ export function registerMemoryTurns(
           changed(threadId);
         } else {
           const current = () => threads.get(threadId)?.start?.seq === start.seq && !threads.get(threadId)?.marked;
-          if (!current() || (await bb.sdk.threads.get({ threadId })).status !== "active" || !current()) return;
+          if (!current() || (await bb.sdk.threads.get({ threadId })).status !== "active" || !current()) {
+            if (facts) facts.outcome = "brief_preempted";
+            return;
+          }
           // Configuration is preparation, not a delivery receipt; resend the full brief so this steer stands alone.
           await bb.sdk.threads.send({ threadId, mode: "steer", input: agentOnly(context.exactText) });
           deps.workstreams.record(context, "match", context.exactText);
@@ -386,13 +422,20 @@ export function registerMemoryTurns(
     const started = Date.now();
     let out: z.infer<typeof contextSchema>;
     try {
+      if (facts) facts.cliStarted = true;
       out = await runner.run(args, contextSchema, { cwd: cwd ?? undefined });
     } catch (err) {
+      if (facts) facts.outcome = "lookup_error";
       tracker.failed(threadId, message(err));
       changed(threadId);
       return;
     }
     const ms = Date.now() - started;
+    if (facts) {
+      facts.hitCount = out.hits.length;
+      facts.hits = out.hits.slice(0, TASKS_PER_EVENT).map(({ id, synced, via }) => ({ id, synced, link: via?.kind }));
+      facts.outcome = out.hits.length === 0 ? "no_hits" : "no_offer_text";
+    }
     if (!out.hitsText) return;
     // A lookup that outlived its request would steer into the save turn or the next request, and a steer on an
     // idle thread starts a turn, which would make the save turn's start fail.
@@ -400,9 +443,14 @@ export function registerMemoryTurns(
       const entry = threads.get(threadId);
       return entry?.start?.seq === start.seq && !entry.marked;
     };
-    if (!current() || (await bb.sdk.threads.get({ threadId })).status !== "active" || !current()) return;
+    if (facts) facts.outcome = "steer_error";
+    if (!current() || (await bb.sdk.threads.get({ threadId })).status !== "active" || !current()) {
+      if (facts) facts.outcome = "late";
+      return;
+    }
     try {
-      await bb.sdk.threads.send({ threadId, mode: "steer", input: agentOnly(out.hitsText) });
+      const sent = await bb.sdk.threads.send({ threadId, mode: "steer", input: agentOnly(out.hitsText) });
+      if (facts) facts.outcome = sent?.delivery === "sent" ? "steer_sent" : sent?.delivery === "queued" ? "steer_queued" : "steer_return_unknown";
     } catch (err) {
       bb.log.warn(`steering matching tasks into ${threadId} failed: ${message(err)}`);
       return;
@@ -550,33 +598,74 @@ export function registerMemoryTurns(
   }
 
   bb.events.on("thread.active", async ({ thread }) => {
+    const feedbackObservation = deps.telemetry?.beginFeedbackRequest(thread.id);
+    const notifiedAt = feedbackObservation ? Date.now() : 0;
+    const previous = threads.get(thread.id);
+    if (previous) delete previous.feedbackObservation;
     if (deps.restricted?.(thread)) return;
+    const entry = turnOf(thread.id);
+    if (entry.marked) return;
+    if (feedbackObservation) entry.feedbackObservation = feedbackObservation;
     try {
-      const entry = turnOf(thread.id);
-      if (entry.marked) return;
       const rows = await bb.sdk.threads.events.list({
         threadId: thread.id,
         types: ["client/turn/requested"],
         order: "desc",
         limit: "1",
       });
-      const start = rows[0] ? readStart(rows[0], bb.pluginId) : null;
-      if (start === null || entry.marked) return;
+      const row = rows[0];
+      const start = row ? readStart(row, bb.pluginId) : null;
+      if (entry.marked) return;
+      const parent = startedBy(thread);
+      const steerable = STEER_PROVIDERS.has(thread.providerId);
+      const initiator = start?.initiator;
+      const observed = row && deps.telemetry?.observe(thread.id, row.seq, {
+        shape: start === null ? "unknown" : start.first ? "first" : "later",
+        initiator: initiator === "user" || initiator === "agent" || initiator === "system" ? initiator : "unknown",
+        child: parent !== null,
+        steerable,
+      }, threadAudience(thread.visibility, parent !== null));
+      if (start === null) {
+        observed?.decision("unknown", "unknown");
+        return;
+      }
       entry.start = start;
-      const mode = await deps.modeOf(thread);
-      const limit = hitLimit({ mode, providerId: thread.providerId, start });
-      const firstBrief = start.first && start.initiator === "user" && mode !== "off" && STEER_PROVIDERS.has(thread.providerId);
-      if (limit !== null || firstBrief) await matchTasks(thread.id, start, limit, startedBy(thread));
+      try {
+        const mode = await deps.modeOf(thread);
+        const { reason, limit } = matchingDecision({ mode, providerId: thread.providerId, start });
+        observed?.decision(mode, reason);
+        if (feedbackObservation && threads.get(thread.id)?.feedbackObservation === feedbackObservation && !entry.marked &&
+          reason === "eligible" && row && thread.status === "active" && thread.visibility === "visible" &&
+          notifiedAt - row.createdAt >= 0 && notifiedAt - row.createdAt <= FEEDBACK_REQUEST_MAX_AGE_MS &&
+          feedbackTarget.safeParse(row.data).success) {
+          observed?.bindFeedback(feedbackObservation);
+        }
+        const firstBrief = start.first && start.initiator === "user" && mode !== "off" && steerable;
+        if (limit !== null || firstBrief) {
+          const record = limit === null ? undefined : observed?.lookup();
+          const facts: LookupFacts | undefined = record && { outcome: "setup_error", cliStarted: false, hitCount: null, hits: [] };
+          try {
+            await matchTasks(thread.id, start, limit, parent, facts);
+          } finally {
+            if (facts) record?.(facts);
+          }
+        }
+      } finally {
+        observed?.decision("unknown", "unknown");
+      }
     } catch (err) {
       bb.log.warn(`reading the request of ${thread.id} failed: ${message(err)}`);
+    } finally {
+      if (entry.feedbackObservation === feedbackObservation) delete entry.feedbackObservation;
     }
   });
 
   bb.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
-    if (deps.restricted?.(thread)) return;
+    deps.telemetry?.endRequest(thread.id);
+    const entry = threads.get(thread.id);
+    if (entry) delete entry.feedbackObservation;
+    if (deps.restricted?.(thread) || !entry) return;
     try {
-      const entry = threads.get(thread.id);
-      if (!entry) return;
       if (entry.marked) {
         settle(thread.id, entry);
         return;
@@ -616,8 +705,10 @@ export function registerMemoryTurns(
 
   // A failed request earns no save turn, and a failed save turn ends like a finished one.
   bb.events.on("thread.failed", ({ thread }) => {
+    deps.telemetry?.endRequest(thread.id);
     try {
       const entry = threads.get(thread.id);
+      if (entry) delete entry.feedbackObservation;
       if (entry?.marked) settle(thread.id, entry);
       else if (entry) {
         entry.start = null;
@@ -629,6 +720,7 @@ export function registerMemoryTurns(
   });
 
   const drop = ({ thread }: { thread: { id: string } }): void => {
+    deps.telemetry?.endRequest(thread.id);
     threads.delete(thread.id);
   };
   bb.events.on("thread.archived", drop);

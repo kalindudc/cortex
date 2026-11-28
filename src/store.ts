@@ -583,7 +583,7 @@ const ACTIVITY_SQL = `MAX(t.created, COALESCE(e.edited, 0), COALESCE((
  */
 const MEMORY_EXCLUDED_SQL = "EXISTS (SELECT 1 FROM memory_exclusions x WHERE x.task_id = t.id)";
 const MEMORY_UPDATE_SUMMARIES_SQL = `SELECT summary FROM updates
-  WHERE task_id = ? AND summary NOT LIKE 'status \u2192 %' AND summary <> 'created' ORDER BY id;`;
+  WHERE task_id = ?1 AND summary NOT LIKE 'status \u2192 %' AND summary <> 'created' ORDER BY id`;
 
 /**
  * A GROUP_CONCAT'd tag list as a sorted array. Sorted here, not with GROUP_CONCAT(... ORDER BY), which needs
@@ -3311,17 +3311,46 @@ export class Store {
         : [];
       if (lexical && hits.length < limit) {
         hits.push(
-          ...this.searchMemoryFromIndex(terms, {
-            ...opts,
-            limit: limit - hits.length,
-            exclude: [...(opts.exclude ?? []), ...own, ...hits.map(hit => hit.id)],
-            recent,
-            phrases,
-          }),
+          ...this.searchMemoryFromIndex(
+            terms,
+            {
+              ...opts,
+              limit: limit - hits.length,
+              exclude: [...(opts.exclude ?? []), ...own, ...hits.map(hit => hit.id)],
+              recent,
+              phrases,
+            },
+            this.lexicalPrScope(refs.prs),
+          ),
         );
       }
       return { terms, recent, hits };
     });
+  }
+
+  private lexicalPrScope(prs: readonly string[]): ((id: number) => boolean) | undefined {
+    if (prs.length === 0) return;
+    const suffix = (key: string) => key.slice(key.lastIndexOf("/"));
+    const requested = new Set(prs.map(key => key.toLowerCase()));
+    const requestedSuffixes = new Set([...requested].map(suffix));
+    // Parse the original fields separately so a fence in one field cannot hide a citation in another.
+    const sources = this.db.query<{ text: string }, [number]>(
+      `SELECT title AS text FROM tasks WHERE id = ?1
+       UNION ALL SELECT body FROM tasks WHERE id = ?1 AND body IS NOT NULL
+       UNION ALL SELECT summary FROM (${MEMORY_UPDATE_SUMMARIES_SQL});`,
+    );
+    return id => {
+      let conflicting = false;
+      for (const { text } of sources.all(id)) {
+        // Every supported qualified spelling puts a #, ! or / before its digits after normalization.
+        if (!/[#!/]\d/.test(text.normalize("NFKC"))) continue;
+        for (const key of memoryKeys(text).prs.keys()) {
+          if (requested.has(key)) return true;
+          conflicting ||= requestedSuffixes.has(suffix(key));
+        }
+      }
+      return !conflicting;
+    };
   }
 
   /**
@@ -3356,7 +3385,11 @@ export class Store {
     return this.withPreparedMemory(() => this.searchMemoryFromIndex(terms, opts));
   }
 
-  private searchMemoryFromIndex(terms: readonly string[], opts: MemoryRankingOptions): MemoryHit[] {
+  private searchMemoryFromIndex(
+    terms: readonly string[],
+    opts: MemoryRankingOptions,
+    inScope?: (id: number) => boolean,
+  ): MemoryHit[] {
     const limit = clampInt(opts.limit ?? MEMORY_LIMITS.hits, 1, MEMORY_LIMITS.maxHits);
     const exclude = new Set(opts.exclude ?? []);
     const matchOne = this.db.query<{ id: number }, [string]>(
@@ -3436,17 +3469,21 @@ export class Store {
       );
       for (const hit of kept.values()) hit.activity = activityOf.get(hit.taskId)?.activity ?? 0;
     }
-    const best = [...kept.values()]
-      .sort(
-        (a, b) =>
-          Number(phraseTasks.has(b.taskId)) - Number(phraseTasks.has(a.taskId)) ||
-          Number(a.dormant) - Number(b.dormant) ||
-          b.groups - a.groups ||
-          (opts.recent ? b.activity - a.activity : 0) ||
-          b.score - a.score ||
-          b.taskId - a.taskId,
-      )
-      .slice(0, limit);
+    const sorted = [...kept.values()].sort(
+      (a, b) =>
+        Number(phraseTasks.has(b.taskId)) - Number(phraseTasks.has(a.taskId)) ||
+        Number(a.dormant) - Number(b.dormant) ||
+        b.groups - a.groups ||
+        (opts.recent ? b.activity - a.activity : 0) ||
+        b.score - a.score ||
+        b.taskId - a.taskId,
+    );
+    const best: Kept[] = [];
+    for (const hit of sorted) {
+      if (inScope && !inScope(hit.taskId)) continue;
+      best.push(hit);
+      if (best.length === limit) break;
+    }
     // The snippet comes from the section TEXT (column 3) when it matched, else
     // from the title (column 1): a tags-column snippet is just the tag names.
     const snippetOf = (column: number) =>

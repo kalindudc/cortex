@@ -11,6 +11,7 @@ import type { Applicability, Knowledge, WorkstreamBinding } from "./workstream-c
 import { CONFIGURE_CONTEXT_MAX, workstreamConfiguration } from "./workstream-agents";
 import { registerMemoryTurns } from "./turns";
 import { createMemoryTracker } from "./memory";
+import { registerMemoryTelemetry } from "./memory-telemetry";
 import { createCortexState } from "./state";
 
 const T = "thr_aaaaaaaa",
@@ -312,12 +313,19 @@ describe("reference-first startup context", () => {
     s.service.store.setSection("sec_envoy", 0, { ...binding, applicability: app, budgetTokens: 3000 });
     s.threads.set(T, { ...s.threads.get(T)!, status: "active", providerId: "pi" });
     const context = await s.service.context(T);
+    const telemetry = registerMemoryTelemetry(s.bb);
+    telemetry.setEnabled(true);
     registerMemoryTurns(s.bb, { runner: s.runner, workstreams: s.service, tracker: createMemoryTracker(3),
-      state: createCortexState(s.bb, s.runner), publish: () => {}, modeOf: async () => "read" });
+      state: createCortexState(s.bb, s.runner), publish: () => {}, modeOf: async () => "read", telemetry });
     await s.harness.behavior.emitThreadEvent("thread.active", { thread: s.threads.get(T)! });
+    telemetry.dispose();
     expect(s.harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
     expect(s.service.store.receipts(T, 10, 0).receipts[0]?.text).toBe(context.exactText);
     expect(s.calls.some(call => call[0] === "memory")).toBe(false);
+    expect(telemetry.report()).toMatchObject({
+      requests: { observed: 1, ordinaryLookupEligible: 0, decisions: { too_short: 1 } },
+      lookups: { terminalActions: 0, ordinaryHitSteers: { sentActions: 0, queuedActions: 0 } },
+    });
   });
   test("an index larger than startup is reported without exceeding the host limit", () => {
     const out = composeThreadContext({ binding: { ...binding, budgetTokens: 20000 }, applicability: app,

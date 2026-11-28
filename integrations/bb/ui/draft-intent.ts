@@ -18,18 +18,23 @@ function originOf(value: string): string {
   return url.origin;
 }
 
-export function draftRecoveryScope(servers: ExperimentalServers | null, pluginId: string, sectionId: string, browserOrigin: string): DraftRecoveryScope {
+/** The active bb server as stable parts, or why it cannot be named safely yet. */
+export function activeServerIdentity(servers: ExperimentalServers | null, browserOrigin: string): { identity: string[] | null; error: string | null } {
   try {
     if (servers?.status === "loading") throw new Error("Wait for the server list to finish loading.");
     const active = servers?.servers.filter(server => server.active);
     if (active && active.length !== 1) throw new Error("The active server cannot be identified safely.");
     const server = active?.[0];
     if (server && !server.id) throw new Error("The active server has no stable identity.");
-    const identity = server ? ["server", server.id, originOf(server.origin)] : ["browser", originOf(browserOrigin)];
-    return { key: `cortex:pending-draft:${JSON.stringify([...identity, pluginId, sectionId])}`, error: null };
+    return { identity: server ? ["server", server.id, originOf(server.origin)] : ["browser", originOf(browserOrigin)], error: null };
   } catch (cause) {
-    return { key: null, error: cause instanceof Error ? cause.message : String(cause) };
+    return { identity: null, error: cause instanceof Error ? cause.message : String(cause) };
   }
+}
+
+export function draftRecoveryScope(servers: ExperimentalServers | null, pluginId: string, sectionId: string, browserOrigin: string): DraftRecoveryScope {
+  const { identity, error } = activeServerIdentity(servers, browserOrigin);
+  return identity ? { key: `cortex:pending-draft:${JSON.stringify([...identity, pluginId, sectionId])}`, error: null } : { key: null, error };
 }
 
 export function pendingDraft(input: PendingDraft["input"], preview: DraftPreview): PendingDraft {

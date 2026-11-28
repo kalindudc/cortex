@@ -1,10 +1,11 @@
 import type { BbPluginApi, PluginThreadEventPayloads } from "@get-bb/plugin-sdk";
 
 type Thread = { id: string; parentThreadId: string | null; lifecycleOwnerThreadId?: string | null };
+type ThreadWithVisibility = Thread & Pick<PluginThreadEventPayloads["thread.created"]["thread"], "visibility">;
 const PAGE = 100;
 
 /** Configure is synchronous and its context omits lifecycle ownership. */
-export async function cacheMemoryThreadRoles(bb: BbPluginApi) {
+export async function cacheMemoryThreadRoles(bb: BbPluginApi, onThread?: (thread: ThreadWithVisibility) => void) {
   const starters = new Map<string, { owners: Set<string>; visible: boolean }>();
   const children = new Map<string, number>();
   const configured = new Map<string, boolean>();
@@ -25,13 +26,13 @@ export async function cacheMemoryThreadRoles(bb: BbPluginApi) {
     if (visible) for (const owner of owners) children.set(owner, (children.get(owner) ?? 0) + 1);
   }
 
-  type Visibility = Pick<PluginThreadEventPayloads["thread.created"]["thread"], "visibility">;
-  const observe = ({ thread }: { thread: Thread & Visibility }) => {
+  const observe = ({ thread }: { thread: ThreadWithVisibility }) => {
     if (seeding) observed.add(thread.id);
     const owners = new Set<string>();
     if (thread.parentThreadId) owners.add(thread.parentThreadId);
     if (thread.lifecycleOwnerThreadId) owners.add(thread.lifecycleOwnerThreadId);
     remember(thread.id, owners, thread.visibility === "visible");
+    onThread?.(thread);
   };
   bb.events.on("thread.created", observe);
   bb.events.on("thread.active", observe);

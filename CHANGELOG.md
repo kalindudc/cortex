@@ -9,6 +9,13 @@ Cortex follows [semantic versioning](https://semver.org). Each release has a sec
   also take priority over shorthand. A lookup that combines references and keywords prepares the index only once.
 - **BB searches the ask, not the Cortex context label.** The label on the New thread context pill no longer takes
   up the search's word budget. This also applies when a save turn looks for an existing note to attach to.
+- **Insights shows local memory activity in bb.** Choose 7, 30 or 90 days to see lookup outcomes, recalls and timing.
+  Insights reads only when opened or requested. Recording defaults to 90 days of local metadata, without prompts,
+  queries or note text. A later matching read is not proof a note helped.
+- **Try agent feedback without an extra turn.** When enabled, an agent can report on a note it read in the same
+  request as a save it was already making. Feedback is off by default and does not change ranking.
+- **The docs start with durable memory.** The README and architecture guide show how notes carry across sessions
+  and how the CLI, desktop app and agent integrations fit together.
 
 ## 0.110.3 - 2026-11-24
 

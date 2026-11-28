@@ -1,0 +1,20 @@
+[data-cortex] .cortex-insights-bar {
+  box-sizing: border-box;
+  min-width: 0;
+  box-shadow: inset -2px 0 0 var(--background);
+  transition: width 420ms cubic-bezier(.2, .7, .2, 1);
+}
+
+[data-cortex] .cortex-insights-col {
+  box-sizing: border-box;
+  transition: height 420ms cubic-bezier(.2, .7, .2, 1);
+}
+
+/* Unknown parts (no record, eligibility unknown) are hatched in the text colour, never in a status colour. */
+[data-cortex] .cortex-insights-hatch {
+  background: repeating-linear-gradient(135deg, color-mix(in oklab, var(--foreground) 55%, transparent) 0 2px, transparent 2px 5px);
+}
+
+[data-cortex] .cortex-insights-unmeasured {
+  background: repeating-linear-gradient(90deg, color-mix(in oklab, var(--foreground) 8%, transparent) 0 6px, transparent 6px 12px);
+}

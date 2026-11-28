@@ -2,17 +2,37 @@
 budget: 250
 sources: [src/cli.ts, src/daemon.ts, src/commands/serve.ts, src/commands/watch.ts, src/server.ts, src/api.ts,
   src/client.ts, src/contracts.ts, src/subscription.ts, src/events.ts, src/ownership.ts, src/paths.ts, src/store.ts,
-  src/backup.ts, src/workstreams.ts, src/desktop/bridge.ts, src/desktop/daemon.ts, integrations/desktop/main.ts,
-  integrations/bb/cli.ts, integrations/bb/watch.ts, src/extensions/pi.ts]
+  src/backup.ts, src/workstreams.ts, src/memory.ts, src/commands/memory.ts, src/desktop/bridge.ts,
+  src/desktop/daemon.ts, integrations/desktop/main.ts, integrations/bb/cli.ts, integrations/bb/watch.ts,
+  integrations/bb/turns.ts, integrations/bb/server.ts, src/extensions/pi.ts]
 ---
 
 # How cortex works
 
-You and your agents can open the same tasks from the command line or the desktop app. The data lives on your machine.
-A daemon, or background process, lets every open window see a change as it happens. If you're changing Cortex,
-start with [Under the hood](#under-the-hood) and [Rules to keep](#rules-to-keep).
+Say an agent verifies that a failed write leaves the cache intact. Its update records who checked it. The task
+body holds the decision: invalidate only after a successful write. The next session can check the sources before
+changing the code. The task and its history stay on your machine for you and your agents to maintain.
+
+## How a note reaches the next session
+
+![A local task stores its current note and attributed updates. A lookup can suggest an eligible match, and recall by ID loads the task and checks the cited files.](images/memory-flow.svg)
+
+1. **Save.** Keep the current decision and source paths in the task body. Add an attributed update for the finding
+   or change. You can revise the body or keep the task out of agent memory without deleting its history.
+2. **Find.** Cortex builds and refreshes a search index from tasks as needed. Matching spans lanes (projects), with
+   preference for the checkout's lane. Excluded tasks stay out of suggestions. With lookup enabled, a substantive
+   first request or a later one asking about earlier work can qualify. bb also checks provider support and limits
+   delegates to linked tasks. A match or preview is not proof the model received or used it.
+3. **Load.** Skip straight to the task if you know its ID, even if it's excluded. Use `cortex_recall` with its
+   `@id` in bb or standalone pi, or `cortex memory show` on the CLI. The load checks cited paths against the checkout.
+   If the note is stale or can't be checked, verify its sources before relying on it.
+
+See [memory modes and freshness](memory.md) and [what agents receive in bb](bb.md#what-agents-receive).
+If you're changing Cortex, see [Under the hood](#under-the-hood) and [Rules to keep](#rules-to-keep).
 
 ## The big picture
+
+The daemon is a background process that keeps open desktop windows up to date.
 
 ![Cortex architecture: bb and standalone pi call the CLI. The CLI uses the daemon or runs in-process. The desktop renderer goes through desktop main, which uses the private socket. Both command paths use Store.](images/architecture.svg)
 
@@ -28,13 +48,11 @@ start with [Under the hood](#under-the-hood) and [Rules to keep](#rules-to-keep)
 
 ## What happens when you run a command?
 
-When you run `cortex add "fix the login bug"`, it looks for the daemon serving your database. If it finds one, it
-sends one create request and prints the result. The daemon publishes the change after the write commits. If there
-is no daemon, `cortex add` uses the in-process path instead. It does not start a daemon.
+When you run `cortex add "Cache invalidation"`, it sends one create request to the running daemon and prints the
+result. The daemon publishes after commit. Without a daemon the command runs in-process without starting one.
 
-Desktop main runs `cortex serve` to attach to or start the daemon. Quitting the app leaves it running.
-`cortex watch` starts it when needed to follow changes, including for the bb plugin. `cortex stop` stops only
-this database's daemon. Open windows reconnect when it restarts.
+Desktop main runs `cortex serve` to attach or start, and `cortex watch` starts the daemon if needed, including for bb.
+Quitting the app leaves the daemon running. `cortex stop` stops it for this database. Windows reconnect on restart.
 
 ## Where does your data live?
 
@@ -48,17 +66,14 @@ this database's daemon. Open windows reconnect when it restarts.
 
 ### How does the schema upgrade?
 
-New tables and indexes appear automatically whenever cortex opens the database for writing. Changes to existing
-tables are table rebuilds, applied only by `cortex init`; until you run it, cortex warns that migrations are pending.
-For each rebuild init backs up the database, checks the result (row counts, integrity, foreign keys) and drops the
-old table only when every check passes. A rebuild needs the database alone, so while a daemon runs, init asks you to
-`cortex stop` first. Every past rebuild stays in the code, so a database from any earlier version still upgrades.
+Writable opens add tables and indexes from the schema. Rebuilds require `cortex init` and no running daemon. Init
+backs up the database and checks row counts, integrity and foreign keys before dropping the old table. Cortex
+warns while rebuilds are pending and keeps past rebuilds so older databases still upgrade.
 
 ## Why a daemon?
 
-A live stream lets windows see a write as it happens rather than on the next poll. That is why a normal command
-uses a running daemon instead of opening the database beside it: a write that bypasses the daemon cannot reach
-its event stream.
+Windows see writes as they happen rather than on the next poll. Normal commands go through the running daemon
+because a write that bypasses it cannot reach its event stream.
 
 ## What happens when two writers collide?
 
@@ -66,25 +81,14 @@ Agents and app windows can write the same task at the same time. Cortex treats t
 
 - CLI writes, which agents use, are last-writer-wins; `cortex edit --message --unless-status` adds an update in one write.
 - Desktop app edits are guarded per field. Each field of a task (title, body, priority, lane, status) carries a
-  version, and a save sends the version you last saw. If someone changed that field meanwhile, nothing is written:
-  you see a conflict, your input is kept, and you choose to keep yours or take theirs. Lane and tag edits work the
-  same way. Different fields never conflict: you can fix a title while an agent changes the status.
-
-```
-you open task 12 and start rewriting its body
-an agent runs:  cortex edit 12 -b "new plan"
-you save        -> conflict: the body changed since you opened it; your draft is kept
-```
-
-Why not guard only the title and body by comparing their text? Status, priority, lane and the lane and tag edits
-would then have no guard, and one writer could still silently undo another.
+  version, and a save sends the version you last saw. If an agent changed the same field, you get a conflict and
+  keep your draft. Different fields never conflict. Lane and tag edits carry guards too, so neither one can be
+  silently undone by a stale save.
 
 ## One owner at a time
 
-Only one cortex process owns a database at any moment: the daemon while it runs, or a single command for the length
-of its work when none runs. Ownership is a lease: a lock on `cortex.db.owner.lock` that the operating system releases
-the moment the owner exits, even if it crashes or is killed. So a crashed daemon never leaves the database locked;
-the next command or daemon takes over and cleans up after it. For you, this means:
+The daemon or one offline command owns the database. The operating system releases its lease on
+`cortex.db.owner.lock` when the owner exits, even after a crash. The next owner takes over and cleans up.
 
 - While a daemon runs, every command goes through it. `cortex reset` stops it for you; `cortex restore` asks you to
   `cortex stop` first.
@@ -197,21 +201,20 @@ the next command or daemon takes over and cleans up after it. For you, this mean
 
 ### Module ownership
 
-- Entry and plumbing: `src/cli.ts`, `src/args.ts`, `src/stdio.ts`, one citty verb per file in `src/commands/`, and
-  `src/output.ts` (JSON on stdout; the JSON error code, not the exit code, tells errors apart).
-- Client side: `src/daemon.ts` (discovery, withClient, ensureDaemon, stop), `src/client.ts` (the
-  socket transport), `src/api.ts` (the typed client and its errors), `src/subscription.ts` (the SSE client).
-- Daemon side: `src/server.ts` (the Hono app and SSE stream), `src/events.ts`, `src/store.ts` (schema, migrations,
-  guards, receipts, memory index). Shared: `src/contracts.ts` (type-only wire types), `src/ownership.ts`,
-  `src/paths.ts`.
-- Elsewhere: `src/backup.ts`; `src/memory.ts` and `src/extensions/` in [memory](memory.md); `src/desktop/`, `src/ui/`
-  and `src/lib/` in [desktop app](desktop.md); `src/skills.ts` and `src/extensions.ts` embed assets for `cortex agents install`.
-- Agent adapters: `integrations/bb/cli.ts#createCortexRunner` runs and validates CLI calls, and
-  `integrations/bb/watch.ts#registerCortexWatch` follows changes through CLI output. `src/extensions/pi.ts#shouldStepAside`
-  checks whether bb already provides the tools. See [bb](bb.md#under-the-hood) and [memory](memory.md#the-pi-extension).
+- CLI: `src/cli.ts`, `src/args.ts`, `src/stdio.ts`, `src/commands/` and `src/output.ts`. JSON error codes distinguish errors.
+- Client: `src/daemon.ts` for discovery and ownership, `src/client.ts` and `src/api.ts` for requests,
+  and `src/subscription.ts` for events. Server: `src/server.ts`, `src/events.ts` and `src/store.ts`.
+  Shared: `src/contracts.ts` (types only), `src/ownership.ts` and `src/paths.ts`.
+- Memory: `src/store.ts#queryMemory` uses the derived index; `src/commands/memory.ts` calls
+  `src/memory.ts#checkStaleness` in the CLI after the load releases any offline lease.
+- Adapters: `integrations/bb/turns.ts#hitLimit` gates automatic matches. The bb plugin runs and watches the CLI through
+  `integrations/bb/cli.ts#createCortexRunner` and `integrations/bb/watch.ts#registerCortexWatch`.
+  `src/extensions/pi.ts#shouldStepAside` avoids duplicate tools. See [bb](bb.md#under-the-hood) and [pi](memory.md#the-pi-extension).
+- Desktop: `src/desktop/`, `src/ui/` and `src/lib/` in the [desktop guide](desktop.md).
+  `src/backup.ts` owns backups; `src/skills.ts` and `src/extensions.ts` embed agent assets.
 
-The [SVG](images/architecture.svg) is both the diagram and its editable source. When a connection changes, check
-both the figure and [the big picture](#the-big-picture) against these boundaries. Preview the image at README width.
+Edit the [memory](images/memory-flow.svg) and [process](images/architecture.svg) SVGs directly. When a boundary
+changes, check its prose and figure against the source, then preview the affected SVG at README width.
 
 ## Rules to keep
 

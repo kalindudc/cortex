@@ -223,7 +223,7 @@ export function createMemoryWrites(
   const show = async (id: number, signal: AbortSignal) =>
     (await runner.run(["show", String(id), "--json"], shownTask, { signal })).task;
 
-  async function create(input: z.infer<typeof createInput>, call: Call): Promise<string> {
+  async function create(input: z.infer<typeof createInput>, call: Call, onSaved?: () => void): Promise<string> {
     const lane = await laneOf(call, input.lane);
     const author = `bb-${call.threadId}`;
     const digest = createHash("sha256").update(JSON.stringify([author, lane, input.title, input.body])).digest("hex");
@@ -274,6 +274,7 @@ export function createMemoryWrites(
       }
       store.record(digest, task.id, task.created, clock(), why);
       changed(call.threadId, task, true);
+      onSaved?.();
       const result = `Saved ${describeState(task, why)}`;
       const words = titleWords(input.title);
       if (words.size === 0) return withTaskCard(result, task.id);
@@ -298,7 +299,7 @@ export function createMemoryWrites(
     });
   }
 
-  async function revise(input: z.infer<typeof reviseInput>, call: Call): Promise<string> {
+  async function revise(input: z.infer<typeof reviseInput>, call: Call, onSaved?: () => void): Promise<string> {
     if (!deps.atomicEdit) {
       throw new Error(`Update Cortex to revise tasks with an attributed summary. ${NO_SHELL}`);
     }
@@ -333,6 +334,8 @@ export function createMemoryWrites(
       } finally {
         changed(call.threadId, task, true);
       }
+      // A title-only edit does not prove a semantic change; a successful non-identical anchor replacement does.
+      if (input.search !== undefined && input.search !== input.replace) onSaved?.();
       return withTaskCard(`Revised ${describeState(task)}`, task.id);
     });
   }
@@ -375,9 +378,9 @@ export function createMemoryWrites(
   }
 
   return {
-    async note(input: z.infer<typeof noteParameters>, call: Call): Promise<string> {
-      if (input.task_id === undefined) return create(parseForm(createInput, "create", input), call);
-      return revise(parseForm(reviseInput, "revise", input), call);
+    async note(input: z.infer<typeof noteParameters>, call: Call, onSaved?: () => void): Promise<string> {
+      if (input.task_id === undefined) return create(parseForm(createInput, "create", input), call, onSaved);
+      return revise(parseForm(reviseInput, "revise", input), call, onSaved);
     },
     curate,
   };

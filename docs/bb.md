@@ -5,9 +5,8 @@ sources: [integrations/bb/, src/commands/agents.ts, src/commands/workstream.ts, 
 ---
 # Cortex in bb
 
-Cortex gives each connected bb section a shared brief: accepted takeaways that new threads can start with.
-The page opens on an Overview; a section shows its brief as a budget bar, suggestions inline, and why entries are held.
-Workstreams keep knowledge independent of section names; the thread's Cortex and Memory tabs keep task and context controls.
+Cortex gives bb threads durable task memory and connected sections a brief of approved takeaways. Overview opens the
+shared workspace; each thread's Cortex and Memory tabs show its tasks and what context it can receive.
 
 ## Install and upgrade
 
@@ -16,8 +15,9 @@ its npm dependencies and registers it with bb. Repeating it changes only what di
 shows those differences. `cortex agents reset` removes and replaces the plugin, resetting its settings.
 
 When upgrading, stop an older daemon with `cortex stop`; never point the plugin at another production database.
-Settings stay in bb. Reload the plugin after changing its executable path. Appearance settings do not grant
-sharing or erase existing context. Agent documents in memory pauses new inclusions and revisions to included documents.
+Settings stay in bb. Reload after changing the executable path. Appearance settings do not share or erase context.
+Pause agent documents to stop new inclusions and revisions to included documents. Local activity recording is on
+by default and omits prompts, queries and task text. Turning it off drops pending events; saved rows still expire.
 
 ## Connect a section to a workstream
 
@@ -86,9 +86,10 @@ session already has.
 
 Prepare context inserts a visible draft for you to inspect and send. Preparing a draft is not delivery. A reference adds
 information; it cannot replace a running session's earlier text. Start a fresh thread when a clean context is needed.
-Context history keeps returned recall text and accepted sends, never recomputed and never proof an agent used them.
+Context history keeps returned recall text and accepted sends, never proof of use. Other workstreams need a human grant.
 
-A connected section adds its brief to ordinary memory; other workstreams need a human grant (not a shell or CLI guard).
+Insights reads local aggregates on demand for the last 7, 30 or 90 days. Retention (90 days by default) and the row
+cap can shorten what it sees. No observations is not zero activity; a later matching read is not proof of use.
 
 ## Keep conversations clear
 
@@ -112,15 +113,13 @@ don't make a lead. Other delegates save and curate manually. Look up only omits 
 omits recall. Updates work in all modes. Revisions commit their summary with the edit and refuse review or done
 tasks. Excluded saves record a reason. New documents use the checkout's or project's lane, or an existing lane named.
 
-A lead may get a fold checkpoint without changing files. It names member reports already in context and asks
-the lead to revise a matching stream, create one verified stream, or save nothing for routine or saved findings.
+A lead may get a fold checkpoint without changing files. Routine or already-saved findings need no write.
+Agent feedback is off by default. To try it in bb's Pi sessions, enable it with activity recording, reload Cortex
+and start a new session. Either setting off stops recording. If an older session still sends the field after reload,
+omit it. A report needs a same-request read and an intended save. Silence is not a judgment; reports don't affect ranking.
 
-Briefs carry human-approved claims, IDs, revisions and source refs; only nondefault scope, expiry and provenance add
-fields. Explicit ID recall keeps full metadata and captured evidence within its output budget.
-
-Bound threads can propose sourced findings or corrections, not approve them or grant sharing. Scope comes from
-the thread, not tool arguments. Claude Code gets skills from the plugin; others read installed skills. The pi
-extension steps aside in bb to avoid injecting memory twice.
+Bound threads can propose findings, not approve them or grant sharing. The thread determines scope, not tool arguments.
+Claude Code gets skills from the plugin; others read installed skills. The pi extension steps aside inside bb.
 
 ## Under the hood
 
@@ -142,8 +141,9 @@ and knowledge only through the CLI. `src/bbPluginSource.ts` embeds it at build t
   lookups and the starting-thread path for children. Matching and save candidates skip the marked Cortex pill, not ordinary prose.
   A successful writer can get one save turn when no memory was written and no message is queued. File changes take
   priority over folding; `integrations/bb/turns.ts#TURN_LIMITS` bounds reports and cooldown. Workstream routing leaves ranking alone.
-- `app.tsx`, `ui/` and `panel/` use host UI and theme. Shared reads use public host identity, not per-hook RPC clients;
-  only affected views refresh, preserving successful content and in-progress edits.
+- `memory-telemetry.ts` batches plugin database writes and returns bounded aggregates. Thread keys are pseudonyms,
+  not anonymization. Known hidden helpers are excluded; feedback stores a disposition, not the task ID or body.
+- `app.tsx`, `ui/` and `panel/` use host UI and theme. Keyed shared reads refresh affected views and preserve in-progress edits.
 
 ## Rules to keep
 

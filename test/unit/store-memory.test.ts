@@ -801,6 +801,72 @@ describe("linked streams by identifier (Store.memoryLinked)", () => {
   });
 });
 
+describe("qualified PR scope in Store.queryMemory", () => {
+  test("a conflicting lexical leader leaves room for legitimate mixed-query hits", () => {
+    const s = open();
+    const words = "orchid cutover decision";
+    const scoped = `${words} https://forge.example/ALPHA/relay/pull/77`;
+    const exact = s.addTask({ title: "Canonical record", body: `${words} for alpha/relay#77` });
+    const wrong = s.addTask({ title: words, body: `${words} for beta/relay#77` });
+    const general = s.addTask({ title: "Cutover tasks", body: "The cutover decision checklist" });
+    const otherRepo = s.addTask({ title: "Orchid archive", body: "Orchid cutover for beta/infra#77" });
+    const fenced = s.addTask({
+      title: "Decision sample",
+      body: "Orchid cutover decision example\n\n```\nbeta/relay#77\n```",
+    });
+    const lexical = ids(s.queryMemory(words, { exclude: [exact.id] }).hits);
+    expect(lexical[0]).toBe(wrong.id);
+    expect(lexical.slice(1).sort((a, b) => a - b)).toEqual([general.id, otherRepo.id, fenced.id]);
+
+    const hits = s.queryMemory(scoped, { limit: 2 }).hits;
+    expect(hits[0]).toMatchObject({ id: exact.id, via: { kind: "pr", key: "ALPHA/relay#77" } });
+    expect(ids(hits)).toEqual([exact.id, ...lexical.slice(1, 2)]);
+    expect(ids(s.queryMemory(scoped).hits)).toEqual([exact.id, ...lexical.slice(1)]);
+    expect(s.queryMemory(`${scoped} @${wrong.id}`, { limit: 1 }).hits[0]).toMatchObject({
+      id: wrong.id,
+      via: { kind: "named", key: String(wrong.id) },
+    });
+    expect(s.memoryStream(wrong.id)?.task.id).toBe(wrong.id);
+    s.setMemoryExcluded(wrong.id, true);
+    expect(ids(s.queryMemory(`${scoped} @${wrong.id}`).hits)).not.toContain(wrong.id);
+    s.setMemoryExcluded(wrong.id, false);
+
+    s.editTask(wrong.id, { title: `${words} beta/relay#77`, body: `${words} for beta/relay#78` });
+    expect(ids(s.queryMemory(scoped).hits)).not.toContain(wrong.id);
+    s.editTask(wrong.id, { title: words });
+    expect(ids(s.queryMemory(scoped, { limit: 2 }).hits)).toEqual([exact.id, wrong.id]);
+  });
+
+  test("a lexical candidate may cite another owner when it also cites a requested PR", () => {
+    const s = open();
+    at(1_000);
+    const mixed = s.addTask({ title: "Orchid cutover decision for beta/relay#77" });
+    s.addUpdate({ task_id: mixed.id, author: "pi-x", summary: "Also covered gamma/infra#12" });
+    at(2_000);
+    const linked = Array.from({ length: MEMORY_LIMITS.linked }, () =>
+      s.addTask({ title: "Canonical alpha/relay#77" }),
+    ).reverse();
+
+    const hits = s.queryMemory("orchid cutover decision alpha/relay#77 gamma/infra#12").hits;
+    expect(ids(hits)).toEqual([...ids(linked), mixed.id]);
+    expect(hits.at(-1)?.via).toBeUndefined();
+  });
+
+  test("a fresh normalized update summary counts as a conflict, but a private update body does not", () => {
+    const s = open();
+    const words = "orchid cutover decision";
+    const query = () => ids(s.queryMemory(`${words} alpha/relay#77`).hits);
+    const summary = s.addTask({ title: words, body: "```\nalpha/relay#77\n```" });
+    const privateBody = s.addTask({ title: words });
+    expect(query()).toEqual([privateBody.id, summary.id]);
+
+    s.addUpdate({ task_id: summary.id, author: "pi-x", summary: "Follow gitlab：BETA／RELAY！００７７" });
+    s.addUpdate({ task_id: privateBody.id, author: "pi-x", summary: "Recorded", body: "Follow beta/relay#77" });
+    expect(query()).toEqual([privateBody.id]);
+    expect(ids(s.queryMemory(`${words} relay #77`).hits)).toContain(summary.id);
+  });
+});
+
 describe("dormant streams rank after the rest (Store.searchMemory)", () => {
   const DAY = 86_400_000;
 
